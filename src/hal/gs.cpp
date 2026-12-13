@@ -23,6 +23,10 @@
 #include <chrono>
 #ifdef __ANDROID__
 #include <sched.h>
+// ADPF performance-hint reporting lives in the Android glue; end_frame
+// hands it the CPU work of each presented picture (logic share + play,
+// swap/vsync wait excluded).  See android_glue.cpp.
+extern "C" void wots2_android_report_work(double workMs);
 #endif
 
 // ── How a frame gets to the screen ─────────────────────────────────────────
@@ -703,6 +707,7 @@ struct Stats {
     double bufKB = 0;
     long staticHits = 0, skinHits = 0, skinDraws = 0;
     double staticSavedKB = 0;
+    long draws2d = 0, glDraws2d = 0;   // recorded 2D cmds vs GL draws issued
 };
 static Stats s_stats;
 static double stats_now() {
@@ -2737,7 +2742,8 @@ static void play(const Frame& f, const Frame* before, float t) {
         bias(0);
         state_2d();
     };
-    for (const Cmd& c : f.cmds) {
+    for (size_t ci = 0; ci < f.cmds.size(); ci++) {
+        const Cmd& c = f.cmds[ci];
         if ((c.op == Op::Draw2D || c.op == Op::DrawDepth || c.op == Op::Post) && !s_inTarget)
             flush();
         switch (c.op) {
@@ -2770,13 +2776,87 @@ static void play(const Frame& f, const Frame* before, float t) {
             memcpy(s_fogColor, c.f + 4, sizeof(s_fogColor));
             break;
         case Op::Draw2D: {
-            const Vertex* v = verts2(f, c, before, t);
+            // Batching (0.3-claude, from the Claude report): consecutive
+            // recorded 2D draws with IDENTICAL state — same texture, same
+            // primitive (Triangles/Lines only; strips/fans do not
+            // concatenate), same depth (both untested, or same z: depth is
+            // a uniform, not per-vertex), same active UV-rect clamp — go
+            // out as one fresh VBO + one glDrawArrays, in the recorded
+            // order.  Nothing is reordered or sorted: 2D order is
+            // layering/blending order, and any Blend/AlphaRef/other op
+            // between two draws breaks the run by construction.  Text
+            // glyphs and HUD sprites from one sheet are the typical run.
+            // Kill switch: WOTS2_NO_BATCH2D.
+            static const bool noBatch = getenv("WOTS2_NO_BATCH2D") != nullptr;
+            const auto rect_active = [&](const Cmd& d) {
+                return scaled && (d.flags & kUvRect) != 0;
+            };
+            const auto batchable = [&](const Cmd& a, const Cmd& b) {
+                if (b.op != Op::Draw2D || b.tex != a.tex || b.prim != a.prim ||
+                    b.count <= 0)
+                    return false;
+                if ((hal::gs::Prim)a.prim != hal::gs::Prim::Triangles &&
+                    (hal::gs::Prim)a.prim != hal::gs::Prim::Lines)
+                    return false;
+                if (((a.flags ^ b.flags) & kHasZ) != 0)
+                    return false;
+                if ((a.flags & kHasZ) && a.z != b.z)
+                    return false;
+                if (rect_active(a) != rect_active(b))
+                    return false;
+                if (rect_active(a) && memcmp(a.f, b.f, 6 * sizeof(float)) != 0)
+                    return false;
+                return true;
+            };
+            size_t batchEnd = ci + 1;
+            int batchVerts = c.count;
+            if (!noBatch && c.count > 0)
+                while (batchEnd < f.cmds.size() &&
+                       batchable(c, f.cmds[batchEnd]) &&
+                       batchVerts + f.cmds[batchEnd].count <= 65536) {
+                    batchVerts += f.cmds[batchEnd].count;
+                    batchEnd++;
+                }
+            const size_t batchCmds = batchEnd - ci;
+            s_stats.draws2d += (long)batchCmds;
+            s_stats.glDraws2d += 1;
             use_program(s_program);
             bind_tex(c.tex);
-            GLuint freshBuf = fresh_vbo2(v, c.count);
+            GLuint freshBuf = 0;
+            if (batchCmds == 1) {
+                freshBuf = fresh_vbo2(verts2(f, c, before, t), c.count);
+            } else {
+                // Vertices as recorded are contiguous in the frame pool
+                // when nothing transforms them; otherwise gather each
+                // draw's transformed verts (verts2 reuses one scratch).
+                const auto needs_xform = [&](const Cmd& d) {
+                    return (before != nullptr && d.lerp) ||
+                           (s_xoff > 0.0f && (d.flags & (kSpan | kFrameTex)) != 0);
+                };
+                bool contiguous = true, xform = false;
+                for (size_t k = ci; k < batchEnd; k++) {
+                    xform = xform || needs_xform(f.cmds[k]);
+                    if (k > ci && f.cmds[k].first !=
+                                      f.cmds[k - 1].first + (u32)f.cmds[k - 1].count)
+                        contiguous = false;
+                }
+                if (contiguous && !xform) {
+                    freshBuf = fresh_vbo2(f.v2.data() + c.first, batchVerts);
+                } else {
+                    static std::vector<Vertex> gathered;
+                    gathered.clear();
+                    gathered.reserve((size_t)batchVerts);
+                    for (size_t k = ci; k < batchEnd; k++) {
+                        const Cmd& d = f.cmds[k];
+                        const Vertex* v = verts2(f, d, before, t);
+                        gathered.insert(gathered.end(), v, v + d.count);
+                    }
+                    freshBuf = fresh_vbo2(gathered.data(), batchVerts);
+                }
+            }
             // A sprite drawn larger than life must not take in the texels
             // next to it on its sheet.
-            const bool rect = scaled && (c.flags & kUvRect) != 0;
+            const bool rect = rect_active(c);
             if (rect) {
                 float lo[2] = {c.f[0] + c.f[4], c.f[1] + c.f[5]}, hi[2] = {c.f[2] - c.f[4], c.f[3] - c.f[5]};
                 for (int k = 0; k < 2; k++)
@@ -2790,13 +2870,14 @@ static void play(const Frame& f, const Frame* before, float t) {
                 set_depth_mask(true);
                 glUniform1f(s_uDepth, (float)((double)(0xFFFFFFu - (c.z & 0xFFFFFFu)) / 16777215.0));
             }
-            glDrawArrays(gl_prim(c.prim), 0, c.count);
-            stats_draw((int)hal::gs::View::Other, c.count);
+            glDrawArrays(gl_prim(c.prim), 0, batchVerts);
+            stats_draw((int)hal::gs::View::Other, batchVerts);
             drop_fresh(freshBuf);
             if (c.flags & kHasZ)
                 set_depth_test(false);
             if (rect)
                 glUniform4f(s_uUvRect, -1e9f, -1e9f, 1e9f, 1e9f);
+            ci = batchEnd - 1;   // the for loop steps past the batch
             break;
         }
         case Op::DrawDepth: {
@@ -3730,7 +3811,7 @@ void stats_tick() {
            "logic=%.1fms play=%.1fms swap=%.1fms gpu=%.1fms core=%d "
            "buf=%.0f/%.0fKB kinds map=%.0f model=%.0f sky=%.0f other=%.0f "
            "staticHit=%.0f staticSaved=%.0fKB skinHit=%.0f skinDraws=%.0f "
-           "res=%dx%d\n",
+           "2d=%.0f->%.0f res=%dx%d\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -3739,7 +3820,8 @@ void stats_tick() {
            s_stats.kindDraws[0] / f, s_stats.kindDraws[1] / f,
            s_stats.kindDraws[2] / f, s_stats.kindDraws[3] / f,
            s_stats.staticHits / f, s_stats.staticSavedKB / f,
-           s_stats.skinHits / f, s_stats.skinDraws / f, s_physW, s_physH);
+           s_stats.skinHits / f, s_stats.skinDraws / f,
+           s_stats.draws2d / f, s_stats.glDraws2d / f, s_physW, s_physH);
     fflush(stdout);
     s_stats = Stats{};
     s_stats.windowStart = now;
@@ -3779,16 +3861,31 @@ void end_frame() {
         if (left >= 1.0)
             SDL_Delay((Uint32)left);
     };
-    if (stats_enabled() && s_logicStart > 0)
-        s_stats.logicMs += stats_now() - s_logicStart;
+    double logicMsFrame = 0;
+    if (s_logicStart > 0)
+        logicMsFrame = stats_now() - s_logicStart;
+    if (stats_enabled())
+        s_stats.logicMs += logicMsFrame;
     size_frame();
     const int n = pictures_per_frame();
+    double lastPlayMs = 0;
     const auto timed_play = [&](const Frame* before, float t) {
         const double a = stats_now();
         play(s_cur, before, t);
-        s_stats.playMs += stats_now() - a;
+        lastPlayMs = stats_now() - a;
+        s_stats.playMs += lastPlayMs;
     };
     const auto timed_present = [&]() {
+#ifdef __ANDROID__
+        // ADPF: report this picture's CPU work — its play plus an equal
+        // share of the game frame's logic — BEFORE present(), so the
+        // swap/vsync wait inside present() is never reported as work
+        // (that would teach the scheduler the wrong thing).  At 30 fps
+        // n=1 and this is logic+play once per frame; at 60 fps
+        // interpolation each of the two pictures reports play + logic/2
+        // against the 16.7 ms target the glue set.
+        wots2_android_report_work(lastPlayMs + logicMsFrame / (double)n);
+#endif
         const double a = stats_now();
         present();
         s_stats.swapMs += stats_now() - a;
