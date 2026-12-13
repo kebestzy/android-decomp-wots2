@@ -46,6 +46,16 @@ bool connected(u32 port);
 // a strength.  Lasts until told otherwise (the game sends it every frame).
 void rumble(u32 port, bool small, u8 big);
 
+#ifdef __ANDROID__
+// Touch overlay state, written from the Android UI thread and merged into
+// port 0 by poll(): buttons as a pressed-bit mask (Button bits, 1 = held),
+// sticks as DualShock bytes (0x80 = centred, Y not inverted).
+void set_touch(u16 pressedMask, u8 lx, u8 ly, u8 rx, u8 ry);
+// Called once per poll() on the game thread: the Android layer applies any
+// pending settings (video/lighting/volume) here, where the GL context lives.
+void set_android_frame_hook(void (*fn)());
+#endif
+
 // Debug aid (scripted runs): hold port 0's left stick at (x, y) for the next
 // two polls.
 void debug_stick(u8 x, u8 y);

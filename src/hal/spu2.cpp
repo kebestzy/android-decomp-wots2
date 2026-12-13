@@ -171,7 +171,11 @@ void init() {
     want.freq     = 48000;
     want.format   = AUDIO_S16SYS;
     want.channels = 2;
+#ifdef __ANDROID__
+    want.samples  = 2048;   // Snapdragon-680 class: 1024 crackles, 2048 is the safe default
+#else
     want.samples  = 1024;
+#endif
     want.callback = audio_callback;
 
     s_audio_dev = SDL_OpenAudioDevice(nullptr, 0, &want, &s_spec, 0);
@@ -181,6 +185,10 @@ void init() {
         SDL_PauseAudioDevice(s_audio_dev, 0);
 
     printf("[SPU2] init @ %d Hz %d-ch\n", s_spec.freq, s_spec.channels);
+}
+
+void set_master_volume(float v) {
+    s_master = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
 }
 
 void shutdown() {

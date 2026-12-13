@@ -9,6 +9,9 @@ namespace hal::spu2 {
 
 void init();
 void shutdown();
+// Master volume 0..1 (the settings menu; WOTS2_VOLUME sets the start).  Safe
+// to call from another thread: one float, read by the audio callback.
+void set_master_volume(float v);
 
 // Voice control (mirrors SPU2 register interface)
 void key_on(u32 voice_mask);

@@ -1,7 +1,15 @@
 #define GL_GLEXT_PROTOTYPES
 #include "hal/gs.h"
 #include <SDL2/SDL.h>
+#ifdef __ANDROID__
+// Native OpenGL ES 3.0, no desktop-GL shim: the renderer is shader-based
+// (VBO/VAO + GLSL), so the port is the shader dialect (compile() below),
+// the ES context attributes in init(), and the few desktop-only calls.
+#include <GLES3/gl3.h>
+#include <GLES3/gl3ext.h>
+#else
 #include <SDL2/SDL_opengl.h>
+#endif
 #include "hal/gl_loader.h"
 #include <cmath>
 #include <cstdio>
@@ -439,7 +447,30 @@ void main() {
 
 static GLuint compile(GLenum type, const char* src) {
     GLuint sh = glCreateShader(type);
+#ifdef __ANDROID__
+    // GLSL 330 core -> GLSL ES 3.00.  The shaders use nothing ES 3.0 lacks
+    // (gl_FragDepth, derivatives, textureSize, shadow samplers are core),
+    // but ES fragment shaders have no default float precision and the
+    // shadow sampler types need an explicit precision.
+    std::string es = src;
+    const std::string desktop = "#version 330 core\n";
+    if (es.compare(0, desktop.size(), desktop) == 0)
+        es.replace(0, desktop.size(),
+                   "#version 300 es\n"
+                   "precision highp float;\n"
+                   "precision highp int;\n"
+                   "precision lowp sampler2DShadow;\n"
+                   "precision lowp sampler2DArrayShadow;\n");
+    // The shadow depth-only fragment shader declares no output; some ES
+    // drivers refuse that.  Draw buffers are GL_NONE there, so a dummy
+    // output that is never written is discarded anyway.
+    if (type == GL_FRAGMENT_SHADER && es.find("out vec4") == std::string::npos)
+        es.insert(es.find("void main"), "out vec4 wots2_dummy_out;\n");
+    const char* esSrc = es.c_str();
+    glShaderSource(sh, 1, &esSrc, nullptr);
+#else
     glShaderSource(sh, 1, &src, nullptr);
+#endif
     glCompileShader(sh);
     GLint ok = 0;
     glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
@@ -987,7 +1018,7 @@ static void shadow_pass(const Frame& f, const Frame* before, float t, const floa
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
         glBindFramebuffer(GL_FRAMEBUFFER, s_shadowFbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, s_shadowTex, 0);
-        glDrawBuffer(GL_NONE);
+        { const GLenum none = GL_NONE; glDrawBuffers(1, &none); }
         glReadBuffer(GL_NONE);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, s_shadowFbo);
@@ -1068,7 +1099,7 @@ static void lantern_pass(const Frame& f, const Frame* before, float t, const flo
         glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, s_lanternFbo);
-    glDrawBuffer(GL_NONE);
+    { const GLenum none = GL_NONE; glDrawBuffers(1, &none); }
     glReadBuffer(GL_NONE);
     glViewport(0, 0, 1024, 1024);
     glEnable(GL_DEPTH_TEST);
@@ -1236,7 +1267,7 @@ static void rain_mask_pass(const Frame& f, const Frame* before, float t, const f
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
         glBindFramebuffer(GL_FRAMEBUFFER, s_rainFbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, s_rainTex, 0);
-        glDrawBuffer(GL_NONE);
+        { const GLenum none = GL_NONE; glDrawBuffers(1, &none); }
         glReadBuffer(GL_NONE);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, s_rainFbo);
@@ -2128,7 +2159,11 @@ static void play(const Frame& f, const Frame* before, float t) {
     glUniform2f(s_uScreen, s_lw, (float)s_height);
     glUniform1f(s_uXoff, s_xoff);
     glUniform4f(s_uUvRect, -1e9f, -1e9f, 1e9f, 1e9f);
-    glLineWidth(scaled ? (float)s_physH / (float)s_height : 1.0f);
+    #ifdef __ANDROID__
+            glLineWidth(1.0f);   // ES guarantees only width 1
+#else
+            glLineWidth(scaled ? (float)s_physH / (float)s_height : 1.0f);
+#endif
     s_inTarget = false;
     // The map's second group of meshes (blended, writing no depth: lattices,
     // grass, decals) is drawn after the characters and things, still tested
@@ -2530,6 +2565,12 @@ namespace hal::gs {
 static void apply_window() {
     if (s_window == nullptr)
         return;
+#ifdef __ANDROID__
+    // SDLActivity owns the surface (fullscreen landscape); only the swap
+    // interval is ours to set.
+    SDL_GL_SetSwapInterval(getenv("WOTS2_FAST") || !s_video.vsync ? 0 : 1);
+    return;
+#endif
     const bool full = (SDL_GetWindowFlags(s_window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
     if (full != s_video.fullscreen)
         SDL_SetWindowFullscreen(s_window, s_video.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
@@ -2565,9 +2606,15 @@ void init(int width, int height, const char* title) {
     s_height = height;
 
     SDL_Init(SDL_INIT_VIDEO);
+#ifdef __ANDROID__
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
 
@@ -2576,13 +2623,27 @@ void init(int width, int height, const char* title) {
     s_window = SDL_CreateWindow(title,
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         width * 2, width * 2 * 3 / 4,
+#ifdef __ANDROID__
+        SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP);
+#else
         SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
+#endif
 
     s_gl_ctx = SDL_GL_CreateContext(s_window);
     if (s_gl_ctx == nullptr || !wots2_gl_load()) {
-        fprintf(stderr, "[gs] no OpenGL 3.3: %s\n", SDL_GetError());
+        fprintf(stderr, "[gs] no OpenGL"
+#ifdef __ANDROID__
+                        " ES 3.0"
+#else
+                        " 3.3"
+#endif
+                        ": %s\n", SDL_GetError());
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Way of the Samurai 2",
+#ifdef __ANDROID__
+                                 "This needs a graphics driver with OpenGL ES 3.0.", nullptr);
+#else
                                  "This needs a graphics driver with OpenGL 3.3.", nullptr);
+#endif
         exit(1);
     }
     apply_window();
@@ -2714,6 +2775,24 @@ void init(int width, int height, const char* title) {
     glClearColor(0.f, 0.f, 0.f, 1.f);
 
     printf("[GS] init %dx%d\n", width, height);
+    printf("[GS] GL_VERSION=%s GL_RENDERER=%s\n",
+           (const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER));
+#ifdef __ANDROID__
+    {
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        std::string exts;
+        for (GLint i = 0; i < n; i++) {
+            const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            if (e && (strstr(e, "color_buffer") || strstr(e, "s3tc") || strstr(e, "S3TC") ||
+                      strstr(e, "texture_compression") || strstr(e, "anisotropic"))) {
+                exts += e;
+                exts += ' ';
+            }
+        }
+        printf("[GS] relevant extensions: %s\n", exts.empty() ? "(none)" : exts.c_str());
+    }
+#endif
 }
 
 void shutdown() {
@@ -2795,12 +2874,27 @@ static bool write_png(const char* path, const u8* rgb, int w, int h) {
     chunk("IEND", nullptr, 0);
     return fclose(f) == 0;
 }
+// glReadPixels(GL_RGB) is not guaranteed in ES 3.0 (only RGBA is), so on
+// Android read RGBA and drop the alpha.
+static void read_rgb(int w, int h, u8* rgb) {
+#ifdef __ANDROID__
+    std::vector<u8> rgba((size_t)w * h * 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
+        rgb[i * 3 + 0] = rgba[i * 4 + 0];
+        rgb[i * 3 + 1] = rgba[i * 4 + 1];
+        rgb[i * 3 + 2] = rgba[i * 4 + 2];
+    }
+#else
+    glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+#endif
+}
 static void write_shot(const char* name) {
     const int w = s_physW, h = s_physH;
     std::vector<u8> px((size_t)w * h * 3);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, s_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+    read_rgb(w, h, px.data());
     const char* dir = getenv("WOTS2_SHOT_DIR");
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.ppm", dir ? dir : ".", name);
@@ -2844,7 +2938,7 @@ static void debug_frame_hooks() {
         std::vector<u8> px((size_t)w * h * 3);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, s_fbo);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+        read_rgb(w, h, px.data());
         printf("[photo] %s %s\n", write_png(s_picturePath.c_str(), px.data(), w, h) ? "saved" : "could not write",
                s_picturePath.c_str());
         fflush(stdout);
@@ -3040,6 +3134,27 @@ void set_cutout(u32 tex, bool on) {
 }
 
 u32 create_texture_compressed(Compressed format, const Level* levels, int count) {
+#ifdef __ANDROID__
+    // HD texture packs are DXT; Adreno has no S3TC.  Without the extension
+    // glCompressedTexImage2D would leave an incomplete (black) texture, so
+    // hand back a plain white one and say so once.
+    static int s_s3tc = -1;
+    if (s_s3tc < 0) {
+        s_s3tc = 0;
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; i++) {
+            const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            if (e && strstr(e, "GL_EXT_texture_compression_s3tc")) s_s3tc = 1;
+        }
+        if (!s_s3tc)
+            printf("[GS] no S3TC on this GPU: HD texture packs will show white\n");
+    }
+    if (!s_s3tc) {
+        const u8 white[4] = {255, 255, 255, 255};
+        return create_texture(white, 1, 1);
+    }
+#endif
     const GLenum gl = format == Compressed::DXT1 ? 0x83F1      // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
                     : format == Compressed::DXT3 ? 0x83F2      // …DXT3
                     : 0x83F3;                                  // …DXT5
@@ -3209,6 +3324,26 @@ void begin_3d(const float* mvp, View kind, u32 who) {
 
 void set_lighting(const Lighting& lighting) {
     s_base = lighting;
+#ifdef __ANDROID__
+    // The distance buffer is R32F: rendering into it needs
+    // EXT_color_buffer_float.  Without it the frame FBO would go
+    // incomplete, so AO / depth of field / god rays stay off instead.
+    if (s_window != nullptr && (s_base.ao || s_base.dof > 0.0f || s_base.godRays > 0.0f)) {
+        static int s_floatFb = -1;
+        if (s_floatFb < 0) {
+            s_floatFb = 0;
+            GLint n = 0;
+            glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+            for (GLint i = 0; i < n; i++) {
+                const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+                if (e && strstr(e, "GL_EXT_color_buffer_float")) s_floatFb = 1;
+            }
+            if (!s_floatFb)
+                printf("[GS] no EXT_color_buffer_float: AO/DOF/god rays off\n");
+        }
+        if (!s_floatFb) { s_base.ao = false; s_base.dof = 0.0f; s_base.godRays = 0.0f; }
+    }
+#endif
     s_base.shadowSize = s_base.shadowSize < 256 ? 256 : s_base.shadowSize > 8192 ? 8192 : s_base.shadowSize;
     s_base.shadowReach = s_base.shadowReach < 2.0f ? 2.0f : s_base.shadowReach;
     s_base.aoRadius = s_base.aoRadius < 0.05f ? 0.05f : s_base.aoRadius;

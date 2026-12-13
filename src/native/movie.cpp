@@ -227,6 +227,14 @@ extern "C" int Movie_Wanted(const char* name) { return Wanted(name ? name : "") 
 
 extern "C" int Movie_Play(const char* path) {
     const std::string file = HostPath(path);
+#ifdef __ANDROID__
+    // No ffmpeg process on Android and no bundled decoder yet (the .PSS
+    // video is MPEG-2; MediaCodec support for it is device-dependent).
+    // Skip cleanly instead of stalling or crashing: the game carries on.
+    printf("[movie] skipped on Android (no movie decoder in this build): %s\n", file.c_str());
+    fflush(stdout);
+    return 0;
+#endif
     if (!Wanted(file)) {
         printf("[movie] skipped (a scripted run): %s\n", file.c_str());
         return 0;

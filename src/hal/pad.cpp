@@ -160,6 +160,23 @@ static u8 axis_byte(SDL_GameController* pad, SDL_GameControllerAxis axis) {
     return (u8)((v + 32768) >> 8);
 }
 
+#ifdef __ANDROID__
+#include <atomic>
+// Implemented in the Android glue: vibrate the phone (no gamepad attached).
+extern "C" void wots2_android_rumble(bool small, int big);
+static std::atomic<u16> s_touchMask{0};
+static std::atomic<u32> s_touchSticks{0x80808080u};   // lx, ly, rx, ry packed
+static void (*s_androidHook)() = nullptr;
+namespace hal::pad {
+void set_touch(u16 pressedMask, u8 lx, u8 ly, u8 rx, u8 ry) {
+    s_touchMask.store(pressedMask, std::memory_order_relaxed);
+    s_touchSticks.store((u32)lx | ((u32)ly << 8) | ((u32)rx << 16) | ((u32)ry << 24),
+                        std::memory_order_relaxed);
+}
+void set_android_frame_hook(void (*fn)()) { s_androidHook = fn; }
+}  // namespace hal::pad
+#endif
+
 namespace hal::pad {
 
 void init()     { SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER); load_script(); }
@@ -272,6 +289,22 @@ void poll() {
         if (rx != 0x80) s_rx[port] = rx;
         if (ry != 0x80) s_ry[port] = ry;
     }
+#ifdef __ANDROID__
+    // The touch overlay merges over keyboard/gamepad on port 0: a held
+    // touch button presses, a deflected touch stick wins over a centred one.
+    {
+        const u16 mask = s_touchMask.load(std::memory_order_relaxed);
+        s_buttons[0] &= (u16)~mask;
+        const u32 st = s_touchSticks.load(std::memory_order_relaxed);
+        const u8 lx = (u8)st, ly = (u8)(st >> 8), rx = (u8)(st >> 16), ry = (u8)(st >> 24);
+        if (lx != 0x80) s_lx[0] = lx;
+        if (ly != 0x80) s_ly[0] = ly;
+        if (rx != 0x80) s_rx[0] = rx;
+        if (ry != 0x80) s_ry[0] = ry;
+    }
+    if (s_androidHook)
+        s_androidHook();
+#endif
     if (s_blocked)
         for (int port = 0; port < 2; port++) {
             s_buttons[port] = 0xFFFF;
@@ -290,6 +323,12 @@ u8  get_right_y(u32 port) { return port < 2 ? s_ry[port] : 128; }
 bool connected(u32 port) { return port == 0 || (port < 2 && s_pads[port] != nullptr); }
 
 void rumble(u32 port, bool small, u8 big) {
+#ifdef __ANDROID__
+    if (port == 0 && !s_pads[0]) {
+        wots2_android_rumble(small, big);
+        return;
+    }
+#endif
     if (port >= 2 || !s_pads[port])
         return;
     SDL_GameControllerRumble(s_pads[port], (Uint16)(big * 257), small ? 0xFFFF : 0, small || big ? 250 : 0);
