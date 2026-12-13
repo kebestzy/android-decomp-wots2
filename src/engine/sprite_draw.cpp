@@ -64,7 +64,16 @@ extern "C" int SpriteSet_DrawEx(void* set, int index, void* params) {
     if (flags & 0x40)
         std::swap(v0, v1);
 
+#ifdef __ANDROID__
+    // The scratchpad address is not guaranteed mappable in an Android app
+    // process (see guest::init).  The packet is only ever handed to
+    // GsDevice_DrawTexturedPrim as a native pointer (other callers pass
+    // stack packets), so a native buffer of the same 16 KB size is exact.
+    alignas(16) static u8 scratchpad[0x4000];
+    SpritePacket* packet = reinterpret_cast<SpritePacket*>(scratchpad);
+#else
     SpritePacket* packet = guest::ptr<SpritePacket>(0x70000000u);      // the scratchpad
+#endif
     packet->tex0 = tex0;
     packet->prim = 0x15E;
     SpriteVertex* out = packet->v;

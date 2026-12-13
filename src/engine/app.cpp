@@ -115,7 +115,16 @@ static const u32* const gFrameRate     = reinterpret_cast<const u32*>(0x2EDA00u)
 enum { kAssetFontTexture = 7, kAssetFontGlyphs = 8 };   // Font/Samu2.Pim, Font/Samu2.Fnt
 enum { kTextLoading = 0x17B };                          // menutext.txt line
 
+#ifdef __ANDROID__
+// 0x10000000 can already be occupied in an Android app process (ART heap
+// reservation / driver mappings) and must never be MAP_FIXED over.  This
+// dummy timer always read as 0 in the mapped page anyway, so keep it in
+// native storage there; see guest::init.
+static volatile u32 t0_count_dummy = 0;
+static volatile u32& T0_COUNT = t0_count_dummy;
+#else
 static volatile u32& T0_COUNT = *reinterpret_cast<volatile u32*>(0x10000000u);
+#endif
 
 // Default render state re-applied at the start of every scene.
 static const float* const kFogParams   = reinterpret_cast<const float*>(0x2D9460u); // 64, 255, 20, 64

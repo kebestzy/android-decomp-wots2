@@ -5,7 +5,9 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <unordered_map>
@@ -43,22 +45,109 @@ Block* next_block(Block* b) {
     return n < guest::ptr<u8>(kHeapEnd) ? reinterpret_cast<Block*>(n) : nullptr;
 }
 
+struct Region { u32 base; u32 size; const char* name; };
+constexpr Region kRegions[] = {
+    {kRamBase, kRamEnd - kRamBase, "main RAM"},
+    {0x10000000, 0x10000, "EE timers/INTC/DMAC"},
+    {0x12000000, 0x10000, "GS privileged registers"},
+    {0x70000000, 0x4000, "scratchpad"},
+};
+
+#if defined(__linux__)
+// Diagnostic: who already occupies (or neighbours) each guest region?
+// On Android the app process arrives with ART heap reservations, HWUI/Adreno
+// mappings and more already in place, and a bare "cannot map" does not say
+// which of them sits on a guest address.  One line per region, into the log.
+void log_guest_maps(const char* stage) {
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) {
+        fprintf(stderr, "[guest-maps] %s: cannot open /proc/self/maps: %s\n",
+                stage, strerror(errno));
+        return;
+    }
+    struct Line { unsigned long long lo, hi; char text[320]; };
+    std::vector<Line> lines;
+    char buf[512];
+    while (fgets(buf, sizeof buf, f)) {
+        Line line{};
+        if (sscanf(buf, "%llx-%llx", &line.lo, &line.hi) != 2)
+            continue;
+        buf[strcspn(buf, "\n")] = '\0';
+        snprintf(line.text, sizeof line.text, "%s", buf);
+        lines.push_back(line);
+    }
+    fclose(f);
+    for (const Region& r : kRegions) {
+        const unsigned long long lo = r.base, hi = (unsigned long long)r.base + r.size;
+        bool any = false;
+        const Line* below = nullptr;
+        const Line* above = nullptr;
+        for (const Line& line : lines) {
+            if (line.lo < hi && lo < line.hi) {
+                fprintf(stderr, "[guest-maps] %s: %s %#x-%#llx OVERLAP: %s\n",
+                        stage, r.name, r.base, hi, line.text);
+                any = true;
+            } else if (line.hi <= lo && (!below || line.hi > below->hi)) {
+                below = &line;
+            } else if (line.lo >= hi && (!above || line.lo < above->lo)) {
+                above = &line;
+            }
+        }
+        if (!any)
+            fprintf(stderr,
+                    "[guest-maps] %s: %s %#x-%#llx free (below: %s | above: %s)\n",
+                    stage, r.name, r.base, hi,
+                    below ? below->text : "-", above ? above->text : "-");
+    }
+    fflush(stderr);
+}
+#else
+void log_guest_maps(const char*) {}
+#endif
+
 bool map_fixed(u32 base, u32 size) {
     void* want = guest::ptr(base);
 #ifdef _WIN32
     void* got = VirtualAlloc(want, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (got != want) {
+        fprintf(stderr, "[guest] cannot map %#x bytes at %#x (VirtualAlloc error %lu)\n",
+                size, base, (unsigned long)GetLastError());
+        return false;
+    }
 #else
 #ifndef MAP_FIXED_NOREPLACE             // (macOS: a hint, checked below)
 #define MAP_FIXED_NOREPLACE 0
 #endif
     void* got = mmap(want, size, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-#endif
     if (got != want) {
-        fprintf(stderr, "[guest] cannot map %#x bytes at %#x\n", size, base);
+        if (got == MAP_FAILED)
+            fprintf(stderr, "[guest] cannot map %#x bytes at %#x: mmap errno=%d (%s)\n",
+                    size, base, errno, strerror(errno));
+        else
+            fprintf(stderr, "[guest] cannot map %#x bytes at %#x (got %p instead)\n",
+                    size, base, got);
         return false;
     }
+#endif
     return true;
+}
+
+#ifdef __ANDROID__
+// Defined in android_glue.cpp: regions reserved the moment libwots2 was
+// loaded, before SDL/EGL/Adreno could grow mappings over guest addresses.
+extern "C" bool wots2_android_guest_reserved(unsigned int base, unsigned int size);
+#endif
+
+bool map_region(const Region& r) {
+#ifdef __ANDROID__
+    if (wots2_android_guest_reserved(r.base, r.size)) {
+        fprintf(stderr, "[guest] %s %#x+%#x already reserved at library load\n",
+                r.name, r.base, r.size);
+        return true;
+    }
+#endif
+    return map_fixed(r.base, r.size);
 }
 
 }  // namespace
@@ -66,11 +155,33 @@ bool map_fixed(u32 base, u32 size) {
 namespace guest {
 
 bool init(const char* elf_path) {
-    if (!map_fixed(kRamBase, kRamEnd - kRamBase) ||
-        !map_fixed(0x10000000, 0x10000) ||     // EE timers / INTC / DMAC
-        !map_fixed(0x12000000, 0x10000) ||     // GS privileged registers
-        !map_fixed(0x70000000, 0x4000))        // scratchpad
+    log_guest_maps("guest::init");
+    // Main RAM is non-negotiable: thousands of decompiled references use its
+    // real PS2 addresses.
+    if (!map_region(kRegions[0]))
         return false;
+#ifdef __ANDROID__
+    // The dummy register pages and the scratchpad are best-effort here: an
+    // Android app process can arrive with a live mapping (ART heap
+    // reservation, driver buffers) already sitting on 0x10000000, and
+    // MAP_FIXED over it would corrupt whatever lives there.  The only
+    // accesses to those addresses (EE timer reads in app.cpp/mt_random.h,
+    // the sprite packet in sprite_draw.cpp) are redirected to native
+    // storage on Android, and nothing reads the GS register page, so a
+    // failed dummy map must not stop the boot.  When the early reservation
+    // in android_glue.cpp won the race, the pages exist exactly as before.
+    for (int i = 1; i < 4; i++) {
+        if (!map_region(kRegions[i]))
+            fprintf(stderr,
+                    "[guest] optional %s region %#x unavailable on Android; "
+                    "continuing (accesses redirected to native storage)\n",
+                    kRegions[i].name, kRegions[i].base);
+    }
+#else
+    if (!map_region(kRegions[1]) || !map_region(kRegions[2]) ||
+        !map_region(kRegions[3]))
+        return false;
+#endif
 
     FILE* f = fopen(elf_path, "rb");
     if (!f) {
