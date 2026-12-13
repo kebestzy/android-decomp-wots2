@@ -88,6 +88,36 @@ enum class View : u8 { Other, Sky, Map, Model };
 // frame before (0 = not said: paired by what its meshes are and their order).
 void begin_3d(const float* mvp, View kind = View::Other, u32 who = 0);
 void draw_mesh(u32 tex, const Vtx3* verts, int count, Prim prim);
+// A mesh whose vertices never change (a map batch): uploaded to a persistent
+// VAO/VBO once, keyed by `cacheKey` (unique per model load + batch), and
+// drawn from there every frame.  `verts` must stay valid while the key is in
+// use; the box is worked out once, at upload.
+void draw_mesh_cached(u32 tex, const Vtx3* verts, int count, Prim prim, unsigned long long cacheKey);
+// GPU skinning (Android performance path): local-space vertices with up to
+// two bone influences, blended and lit in the vertex shader exactly as the
+// CPU path in model.cpp does it (position = p1 x R(b1) + T(b1)*w1 +
+// p2 x R(b2) + T(b2)*w2; normal rotated by b1; colour lit by ambient +
+// sum(facing * colour), times tint, clamped to 255).  Local vertices are
+// cached in a persistent VAO/VBO under `cacheKey`; `pose` is one row-vector
+// matrix per bone (at most 56), copied at record time.  `boxLo`/`boxHi` is
+// the posed culling box (a conservative superset).
+struct SkinVtx {
+    float p1[3], w1;
+    float p2[3], w2;
+    float u, v;
+    u32 rgba;
+    float n[3];
+    int b1, b2;
+};
+struct SkinLight {
+    float dir[3][3];
+    float colour[3][3];
+    float ambient[3];
+    float tint[3];
+};
+void draw_mesh_skinned(u32 tex, const SkinVtx* verts, int count, Prim prim,
+                       unsigned long long cacheKey, const float* pose, int boneCount,
+                       const SkinLight& light, const float* boxLo, const float* boxHi);
 void end_3d();
 // Between begin_3d and end_3d.  A depth bias (in the smallest steps the depth
 // buffer resolves; negative = nearer) settles which of two surfaces in one

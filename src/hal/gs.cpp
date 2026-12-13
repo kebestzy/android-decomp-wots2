@@ -20,6 +20,10 @@
 #include <vector>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
+#ifdef __ANDROID__
+#include <sched.h>
+#endif
 
 // ── How a frame gets to the screen ─────────────────────────────────────────
 // The game draws in immediate mode into a 640 × 448 frame, thirty times a
@@ -420,7 +424,25 @@ void main() {
 
 // 3D program: positions through a matrix.
 static GLuint s_program3d = 0, s_vao3d = 0, s_vbo3d = 0, s_depth = 0;
-static GLint  s_uMvp = -1, s_uAlphaRef3d = -1, s_uFog = -1, s_uFogColor = -1, s_uXScale = -1;
+static GLuint s_programSkin = 0, s_boneUbo = 0;
+// Uniform locations of the two programs that share the 3D fragment shader
+// (plain and skinned); view/lighting uniforms are uploaded lazily to
+// whichever of them a view actually draws with.
+struct FsLocs {
+    GLint mvp = -1, alphaRef = -1, fog = -1, fogColor = -1, xscale = -1;
+    GLint kind = -1, cutout = -1, shadowMat = -1, shadowParams = -1, sunDir = -1;
+    GLint bump = -1, unbake = -1, ambient = -1, sunCol = -1, eye = -1;
+    GLint lights = -1, lightPos = -1, lightCol = -1;
+    GLint lShadow = -1, lShadowMat = -1, lShadowN = -1;
+    GLint rain = -1, rainMat = -1, rainMask = -1;
+    // skinning only
+    GLint boneCount = -1, skinTextured = -1, skinAmbient = -1, skinTint = -1;
+    GLint skinDir = -1, skinColour = -1;
+    int cutoutSet = -1;        // last uCutout uploaded to this program
+    float alphaRefSet = -1.0f; // last uAlphaRef uploaded
+    bool viewDirty = true, lightDirty = true;
+};
+static FsLocs s_locs3d, s_locsSkin;
 static float  s_fog[4] = {0, 0, 0, 0}, s_fogColor[3] = {0, 0, 0};
 struct Vertex3 { float x, y, z, u, v, r, g, b, a; };
 
@@ -442,6 +464,63 @@ void main() {
     vDepth = gl_Position.w;             // distance in front of the viewer
     gl_Position.x *= uXScale;
     gl_Position.y = -gl_Position.y;     // row 0 of the frame is the top line
+}
+)";
+
+
+// GPU skinning: the same blend + lighting bake model.cpp does on the CPU,
+// in the vertex shader.  Bones are row-vector matrices uploaded as-is;
+// read as GLSL (column-major) matrices they are transposed, so
+// bone * vec4(p, w) is p x R + T*w.  Colour: lit bytes clamped to 255,
+// then unpacked as draw_mesh does (textured: /128, else /255; alpha /128).
+static const char* kVertexShaderSkin = R"(#version 330 core
+layout(location = 0) in vec4 aP1;      // local position, weight
+layout(location = 1) in vec4 aP2;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in vec4 aColor;   // raw bytes 0..255
+layout(location = 4) in vec3 aNormal;  // in bone 1's space; zero = none
+layout(location = 5) in ivec2 aBones;
+layout(std140) uniform Bones { mat4 uBones[56]; };
+uniform mat4 uMvp;
+uniform float uXScale;
+uniform int uBoneCount;
+uniform int uSkinTextured;
+uniform vec3 uSkinAmbient;
+uniform vec3 uSkinTint;
+uniform vec3 uSkinDir[3];
+uniform vec3 uSkinColour[3];
+out vec2 vUv;
+out vec4 vColor;
+out float vDepth;
+out vec3 vWorld;
+void main() {
+    vec3 p = vec3(0.0);
+    if (aBones.x >= 0 && aBones.x < uBoneCount)
+        p += (uBones[aBones.x] * aP1).xyz;
+    if (aBones.y >= 0 && aBones.y < uBoneCount)
+        p += (uBones[aBones.y] * aP2).xyz;
+    vec3 rgb = aColor.rgb;
+    if (aNormal != vec3(0.0) && aBones.x >= 0 && aBones.x < uBoneCount) {
+        vec3 n = (uBones[aBones.x] * vec4(aNormal, 0.0)).xyz;
+        float len = length(n);
+        vec3 lit = uSkinAmbient;
+        if (len > 0.0) {
+            n /= len;
+            for (int i = 0; i < 3; i++) {
+                float facing = dot(n, uSkinDir[i]);
+                if (facing > 0.0)
+                    lit += facing * uSkinColour[i];
+            }
+        }
+        rgb = clamp(rgb * lit * uSkinTint, 0.0, 255.0);
+    }
+    vUv = aUv;
+    vColor = vec4(rgb / (uSkinTextured != 0 ? 128.0 : 255.0), aColor.a / 128.0);
+    vWorld = p;
+    gl_Position = uMvp * vec4(p, 1.0);
+    vDepth = gl_Position.w;
+    gl_Position.x *= uXScale;
+    gl_Position.y = -gl_Position.y;
 }
 )";
 
@@ -509,6 +588,11 @@ struct Cmd {
     int match = -1;                     // the same draw in the frame before
     u32 who = 0;                        // Begin3D / Mesh: whose view it is (begin_3d's `who`; 0 = not said)
     float f[16] = {};                   // Begin3D: its matrix; Mesh: its box, lo xyz then hi xyz
+    // Mesh performance paths: 0 = vertices in the frame pool, 1 = static
+    // cached VAO (map), 2 = GPU-skinned cached VAO (i = pose index).
+    u8 meshKind = 0;
+    unsigned long long cacheKey = 0;
+    const void* src = nullptr;          // cached kinds: local verts, to re-upload if evicted
 };
 // The world's view, sun and point lights of a frame (set_world), for the
 // modern lighting.
@@ -522,15 +606,22 @@ struct WorldView {
     float view[16], proj[16], sun[3], sunColour[3];
     std::vector<float> lights;          // n × {x, y, z, radius, r, g, b, 0}
 };
+struct SkinPose {
+    float bones[56][16] = {};
+    int boneCount = 0;
+    hal::gs::SkinLight light = {};
+    const float* posePtr = nullptr;     // dedup within a frame
+};
 struct Frame {
     std::vector<Cmd> cmds;
     std::vector<Vertex> v2;
     std::vector<Vertex3> v3;
+    std::vector<SkinPose> skins;
     std::unordered_map<u64, std::vector<u32>> index;    // draws by what they are, in order
     WorldView world;
     int number = 0;                     // which game frame (for the dust's clock)
     void clear() {
-        cmds.clear(); v2.clear(); v3.clear(); index.clear();
+        cmds.clear(); v2.clear(); v3.clear(); skins.clear(); index.clear();
         world.set = world.ambience = false;
         world.lights.clear();
         world.drips.clear();
@@ -572,6 +663,276 @@ static int s_targetSize = 0;
 static float s_fogBeforeTarget = 0.0f;
 static bool s_inTarget = false;
 
+
+// ── Performance paths (Android SD680 arc, re-applied) ───────────────────────
+// The bottleneck on the phone is CPU draw submission (~1000+ draws/frame):
+// every draw used to re-upload its vertices into one shared VBO (a
+// glBufferData orphan per draw, with the GPU still reading the previous
+// contents) and re-issue the same texture/program/uniform state.  What
+// helps, proven on device in the November arc:
+//   - static map batches and skinned character batches live in persistent
+//     VAO/VBOs, uploaded once (below);
+//   - dynamic draws get a FRESH VBO per draw (gen+upload+draw+delete),
+//     never glBufferSubData appends into a buffer with GPU reads pending
+//     (that was a catastrophic regression on Adreno);
+//   - redundant GL state changes are cached and skipped.
+// [stats] instrumentation (bottom) measures logic/play/swap/gpu so the
+// next phone log decides, instead of guessing.
+struct MeshCacheEntry {
+    GLuint vao = 0, vbo = 0;
+    int count = 0;
+    u32 tex = 0;
+    const void* src = nullptr;
+    size_t bytes = 0;
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    int lastUse = 0;
+};
+static std::unordered_map<unsigned long long, MeshCacheEntry> s_staticCache, s_skinCache;
+static size_t s_staticBytes = 0, s_skinBytes = 0;
+static bool perf_env(const char* name) { return getenv(name) != nullptr; }
+
+// [stats] accumulators, printed every ~5 s (see stats_tick).
+struct Stats {
+    double windowStart = 0;
+    int frames = 0, pictures = 0;
+    long draws = 0, culled = 0, verts = 0;
+    long kindDraws[4] = {};            // map, model, sky, other
+    double logicMs = 0, playMs = 0, swapMs = 0, gpuMs = 0;
+    int gpuSamples = 0;
+    long bufUploads = 0;
+    double bufKB = 0;
+    long staticHits = 0, skinHits = 0, skinDraws = 0;
+    double staticSavedKB = 0;
+};
+static Stats s_stats;
+static double stats_now() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+static bool stats_enabled() {
+#ifdef __ANDROID__
+    return true;
+#else
+    static const bool on = perf_env("WOTS2_STATS");
+    return on;
+#endif
+}
+static void stats_buf(size_t bytes) {
+    s_stats.bufUploads++;
+    s_stats.bufKB += (double)bytes / 1024.0;
+}
+
+// Cached GL state.  Reset to "unknown" whenever code outside these helpers
+// may have changed it (lighting/post passes, present, editor overlay).
+static GLuint s_stateProg = 0, s_stateVao = 0, s_stateTex = 0;
+static int s_stateDepthMask = -1, s_stateDepthTest = -1, s_stateBlendMode = -1;
+static bool s_stateBlendOn = true;
+static int s_stateBias = -999;
+static std::unordered_map<u32, int> s_texWrap;   // tex -> wrap mode last set
+static void state_reset() {
+    s_stateProg = s_stateVao = s_stateTex = 0;
+    s_stateDepthMask = s_stateDepthTest = s_stateBlendMode = -1;
+    s_stateBias = -999;
+    s_locs3d.cutoutSet = s_locsSkin.cutoutSet = -1;
+    s_locs3d.alphaRefSet = s_locsSkin.alphaRefSet = -1.0f;
+}
+static void use_program(GLuint prog) {
+    if (s_stateProg != prog) {
+        glUseProgram(prog);
+        s_stateProg = prog;
+    }
+}
+static void bind_vao(GLuint vao) {
+    if (s_stateVao != vao) {
+        glBindVertexArray(vao);
+        s_stateVao = vao;
+    }
+}
+static void bind_tex(u32 tex) {
+    if (s_stateTex != tex) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        s_stateTex = tex;
+    }
+}
+static void set_wrap(u32 tex, GLenum mode) {
+    if (tex == s_white)
+        return;
+    auto it = s_texWrap.find(tex);
+    if (it != s_texWrap.end() && it->second == (int)mode)
+        return;
+    bind_tex(tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)mode);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)mode);
+    s_texWrap[tex] = (int)mode;
+}
+static void set_depth_mask(bool on) {
+    if (s_stateDepthMask != (int)on) {
+        glDepthMask(on ? GL_TRUE : GL_FALSE);
+        s_stateDepthMask = (int)on;
+    }
+}
+static void set_depth_test(bool on) {
+    if (s_stateDepthTest != (int)on) {
+        if (on) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+        s_stateDepthTest = (int)on;
+    }
+}
+
+// Evict oldest entries (not used in the current/previous frame, so a
+// recorded frame can never reference a deleted VAO) until under the cap.
+static void cache_evict(std::unordered_map<unsigned long long, MeshCacheEntry>& cache,
+                        size_t& total, size_t cap, size_t maxEntries) {
+    while ((total > cap || cache.size() > maxEntries) && !cache.empty()) {
+        auto oldest = cache.end();
+        for (auto it = cache.begin(); it != cache.end(); ++it)
+            if (it->second.lastUse < s_frame - 1 &&
+                (oldest == cache.end() || it->second.lastUse < oldest->second.lastUse))
+                oldest = it;
+        if (oldest == cache.end())
+            break;
+        glDeleteVertexArrays(1, &oldest->second.vao);
+        glDeleteBuffers(1, &oldest->second.vbo);
+        total -= oldest->second.bytes;
+        cache.erase(oldest);
+    }
+}
+
+// Upload (or reuse) a static batch.  Called at record time and again at
+// play time if the entry was evicted in between.
+static MeshCacheEntry* ensure_static(unsigned long long key, u32 tex,
+                                     const hal::gs::Vtx3* verts, int count) {
+    auto it = s_staticCache.find(key);
+    if (it != s_staticCache.end() && it->second.src == verts && it->second.count == count &&
+        it->second.tex == tex) {
+        it->second.lastUse = s_frame;
+        return &it->second;
+    }
+    MeshCacheEntry e;
+    e.count = count;
+    e.tex = tex;
+    e.src = verts;
+    e.bytes = (size_t)count * sizeof(Vertex3);
+    e.lastUse = s_frame;
+    std::vector<Vertex3> conv((size_t)count);
+    for (int i = 0; i < count; i++) {
+        float c[4];
+        unpack(verts[i].rgba, c, tex != 0);
+        conv[(size_t)i] = {verts[i].x, verts[i].y, verts[i].z, verts[i].u, verts[i].v,
+                           c[0], c[1], c[2], c[3]};
+        const float pp[3] = {verts[i].x, verts[i].y, verts[i].z};
+        for (int k = 0; k < 3; k++) {
+            e.lo[k] = pp[k] < e.lo[k] ? pp[k] : e.lo[k];
+            e.hi[k] = pp[k] > e.hi[k] ? pp[k] : e.hi[k];
+        }
+    }
+    glGenVertexArrays(1, &e.vao);
+    glBindVertexArray(e.vao);
+    s_stateVao = e.vao;
+    glGenBuffers(1, &e.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, e.vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)e.bytes, conv.data(), GL_STATIC_DRAW);
+    stats_buf(e.bytes);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex3), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex3), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex3), (void*)(5 * sizeof(float)));
+    if (it != s_staticCache.end()) {
+        glDeleteVertexArrays(1, &it->second.vao);
+        glDeleteBuffers(1, &it->second.vbo);
+        s_staticBytes -= it->second.bytes;
+        it->second = e;
+    } else {
+        it = s_staticCache.emplace(key, e).first;
+    }
+    s_staticBytes += e.bytes;
+    cache_evict(s_staticCache, s_staticBytes, 32u << 20, 4096);
+    auto again = s_staticCache.find(key);
+    return again == s_staticCache.end() ? nullptr : &again->second;
+}
+
+static MeshCacheEntry* ensure_skin(unsigned long long key, u32 tex,
+                                   const hal::gs::SkinVtx* verts, int count) {
+    auto it = s_skinCache.find(key);
+    if (it != s_skinCache.end() && it->second.src == verts && it->second.count == count &&
+        it->second.tex == tex) {
+        it->second.lastUse = s_frame;
+        return &it->second;
+    }
+    MeshCacheEntry e;
+    e.count = count;
+    e.tex = tex;
+    e.src = verts;
+    e.bytes = (size_t)count * sizeof(hal::gs::SkinVtx);
+    e.lastUse = s_frame;
+    glGenVertexArrays(1, &e.vao);
+    glBindVertexArray(e.vao);
+    s_stateVao = e.vao;
+    glGenBuffers(1, &e.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, e.vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)e.bytes, verts, GL_STATIC_DRAW);
+    stats_buf(e.bytes);
+    const GLsizei stride = (GLsizei)sizeof(hal::gs::SkinVtx);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (void*)(4 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, (void*)(8 * sizeof(float)));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, (void*)(10 * sizeof(float)));
+    glEnableVertexAttribArray(4);
+    glVertexAttribPointer(4, 3, GL_FLOAT, GL_FALSE, stride, (void*)(11 * sizeof(float)));
+    glEnableVertexAttribArray(5);
+    glVertexAttribIPointer(5, 2, GL_INT, stride, (void*)(14 * sizeof(float)));
+    if (it != s_skinCache.end()) {
+        glDeleteVertexArrays(1, &it->second.vao);
+        glDeleteBuffers(1, &it->second.vbo);
+        s_skinBytes -= it->second.bytes;
+        it->second = e;
+    } else {
+        it = s_skinCache.emplace(key, e).first;
+    }
+    s_skinBytes += e.bytes;
+    cache_evict(s_skinCache, s_skinBytes, 16u << 20, 4096);
+    auto again = s_skinCache.find(key);
+    return again == s_skinCache.end() ? nullptr : &again->second;
+}
+
+// A fresh VBO for one dynamic draw: gen + upload + draw + delete.  The
+// caller draws (twice for a cut-out fringe) between make and drop.
+static void attribs3() {
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex3), (void*)0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex3), (void*)(3 * sizeof(float)));
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex3), (void*)(5 * sizeof(float)));
+}
+static GLuint fresh_vbo3(const Vertex3* v, int count) {
+    bind_vao(s_vao3d);
+    GLuint buf = 0;
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    const size_t bytes = (size_t)count * sizeof(Vertex3);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, v, GL_STREAM_DRAW);
+    stats_buf(bytes);
+    attribs3();
+    return buf;
+}
+static GLuint fresh_vbo2(const Vertex* v, int count) {
+    bind_vao(s_vao);
+    GLuint buf = 0;
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    const size_t bytes = (size_t)count * sizeof(Vertex);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, v, GL_STREAM_DRAW);
+    stats_buf(bytes);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(2 * sizeof(float)));
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(4 * sizeof(float)));
+    return buf;
+}
+static void drop_fresh(GLuint buf) { glDeleteBuffers(1, &buf); }
+
 static Cmd& push(Op op) {
     s_cur.cmds.emplace_back();
     s_cur.cmds.back().op = op;
@@ -583,6 +944,13 @@ static GLenum gl_prim(u8 prim) {
          : (Prim)prim == Prim::TriangleFan ? GL_TRIANGLE_FAN : GL_TRIANGLE_STRIP;
 }
 static void apply_blend(int mode) {
+    if (s_stateBlendMode == mode && s_stateBlendOn)
+        return;
+    if (!s_stateBlendOn) {
+        glEnable(GL_BLEND);
+        s_stateBlendOn = true;
+    }
+    s_stateBlendMode = mode;
     using hal::gs::Blend;
     switch ((Blend)mode) {
     case Blend::Normal:
@@ -601,10 +969,12 @@ static void apply_blend(int mode) {
 }
 static void set_filter(GLuint tex) {
     glBindTexture(GL_TEXTURE_2D, tex);
+    s_stateTex = tex;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    s_texWrap[tex] = GL_CLAMP_TO_EDGE;
 }
 
 // The shape and size of the frame to draw into, from what was asked for and
@@ -671,13 +1041,12 @@ static void size_frame() {
 static hal::gs::Lighting s_light;      // what is drawn with: the settings, the mood of the moment applied
 static hal::gs::Lighting s_base;       // the settings as set (what lighting() answers)
 static bool  s_litFrame = false;        // this play: the world's lights are known
-static GLint s_uLShadow = -1, s_uLShadowMat = -1, s_uLShadowN = -1;
-static GLint s_uRain = -1, s_uRainMat = -1, s_uRainMask = -1;
+
 static GLuint s_rainFbo = 0, s_rainTex = 0;
 static float s_rain = 0.0f, s_wet = 0.0f;   // the weather now
 static double s_weatherClock = -1.0;
 static GLuint s_lanternFbo = 0, s_lanternTex = 0;
-static GLint s_uUnbake = -1, s_uAmbient = -1, s_uSunCol = -1, s_uEye = -1, s_uSunDir = -1, s_uBump = -1, s_uCutout = -1, s_uKind = -1, s_uShadowMat = -1, s_uShadowParams = -1, s_uLights = -1, s_uLightPos = -1, s_uLightCol = -1;
+
 static GLuint s_programShadow = 0, s_shadowFbo = 0, s_shadowTex = 0, s_noShadowTex = 0;
 static GLint s_uShadowMvp = -1;
 static int s_shadowAlloc = 0;
@@ -902,7 +1271,7 @@ void main() {
 }
 )";
 
-static GLuint link(const char* vsSrc, const char* fsSrc) {
+static GLuint link_program(const char* vsSrc, const char* fsSrc) {
     GLuint vs = compile(GL_VERTEX_SHADER, vsSrc), fs = compile(GL_FRAGMENT_SHADER, fsSrc);
     GLuint p = glCreateProgram();
     glAttachShader(p, vs);
@@ -939,15 +1308,15 @@ static bool lighting_wanted() {
 static void lighting_init() {
     if (s_programShadow != 0)
         return;
-    s_programShadow = link(kShadowVs, kShadowFs);
+    s_programShadow = link_program(kShadowVs, kShadowFs);
     glUseProgram(s_programShadow);
     s_uShadowMvp = glGetUniformLocation(s_programShadow, "uMvp");
     glUniform1i(glGetUniformLocation(s_programShadow, "uTex"), 0);
-    s_pAo = link(kScreenVs, kAoFs);
-    s_pBright = link(kScreenVs, kBrightFs);
-    s_pBlur = link(kScreenVs, kBlurFs);
-    s_pComp = link(kScreenVs, kCompFs);
-    s_pRays = link(kScreenVs, kRaysFs);
+    s_pAo = link_program(kScreenVs, kAoFs);
+    s_pBright = link_program(kScreenVs, kBrightFs);
+    s_pBlur = link_program(kScreenVs, kBlurFs);
+    s_pComp = link_program(kScreenVs, kCompFs);
+    s_pRays = link_program(kScreenVs, kRaysFs);
     glUseProgram(s_pRays);
     glUniform1i(glGetUniformLocation(s_pRays, "uColor"), 0);
     glUniform1i(glGetUniformLocation(s_pRays, "uDepthT"), 1);
@@ -1034,6 +1403,7 @@ static void shadow_pass(const Frame& f, const Frame* before, float t, const floa
     glUniformMatrix4fv(s_uShadowMvp, 1, GL_FALSE, m);
     glBindVertexArray(s_vao3d);
     glBindBuffer(GL_ARRAY_BUFFER, s_vbo3d);
+    attribs3();     // fresh-VBO draws repointed s_vao3d's attribs
     bool inTarget = false;
     int kind = 0;
     for (const Cmd& c : f.cmds) {
@@ -1041,16 +1411,29 @@ static void shadow_pass(const Frame& f, const Frame* before, float t, const floa
         else if (c.op == Op::TargetEnd) inTarget = false;
         else if (c.op == Op::Begin3D) kind = c.i;
         else if (c.op == Op::End3D) kind = 0;
-        else if (c.op == Op::Mesh && (kind == (int)hal::gs::View::Model || (s_light.mapShadows && kind == (int)hal::gs::View::Map))
+        else if (c.op == Op::Mesh && c.meshKind != 2 &&
+                 (kind == (int)hal::gs::View::Model || (s_light.mapShadows && kind == (int)hal::gs::View::Map))
                  && !inTarget && c.count > 0) {
+            // (Skinned meshes are skipped here: no character shadows from
+            // the modern lighting, as in the November arc.)
             static const bool off = getenv("WOTS2_NO_CULL") != nullptr;
             float lo[3], hi[3];
             mesh_box(c, before, lo, hi);
             if (!off && lo[0] <= hi[0] && box_outside(lo, hi, m, 1.0f))
                 continue;           // (outside the shadow's box)
-            const Vertex3* v = verts3(f, c, before, t);
             glBindTexture(GL_TEXTURE_2D, c.tex);
-            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
+            if (c.meshKind == 1) {
+                MeshCacheEntry* e = ensure_static(c.cacheKey, c.tex,
+                                                  (const hal::gs::Vtx3*)c.src, c.count);
+                if (!e) continue;
+                glBindVertexArray(e->vao);
+            } else {
+                const Vertex3* v = verts3(f, c, before, t);
+                glBindVertexArray(s_vao3d);
+                glBindBuffer(GL_ARRAY_BUFFER, s_vbo3d);
+                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
+                stats_buf((size_t)c.count * sizeof(Vertex3));
+            }
             glDrawArrays(gl_prim(c.prim), 0, c.count);
         }
     }
@@ -1111,6 +1494,7 @@ static void lantern_pass(const Frame& f, const Frame* before, float t, const flo
     glUseProgram(s_programShadow);
     glBindVertexArray(s_vao3d);
     glBindBuffer(GL_ARRAY_BUFFER, s_vbo3d);
+    attribs3();
     for (int layer = 0; layer < count; layer++) {
         const float* m = ms + layer * 16;
         glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, s_lanternTex, 0, layer);
@@ -1123,14 +1507,17 @@ static void lantern_pass(const Frame& f, const Frame* before, float t, const flo
             else if (c.op == Op::TargetEnd) inTarget = false;
             else if (c.op == Op::Begin3D) kind = c.i;
             else if (c.op == Op::End3D) kind = 0;
-            else if (c.op == Op::Mesh && kind == (int)hal::gs::View::Model && !inTarget && c.count > 0) {
+            else if (c.op == Op::Mesh && c.meshKind != 2 && kind == (int)hal::gs::View::Model && !inTarget && c.count > 0) {
                 float lo[3], hi[3];
                 mesh_box(c, before, lo, hi);
                 if (lo[0] <= hi[0] && box_outside(lo, hi, m, 1.0f))
                     continue;
                 const Vertex3* v = verts3(f, c, before, t);
                 glBindTexture(GL_TEXTURE_2D, c.tex);
+                glBindVertexArray(s_vao3d);
+                glBindBuffer(GL_ARRAY_BUFFER, s_vbo3d);
                 glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
+                stats_buf((size_t)c.count * sizeof(Vertex3));
                 glDrawArrays(gl_prim(c.prim), 0, c.count);
             }
         }
@@ -1281,6 +1668,7 @@ static void rain_mask_pass(const Frame& f, const Frame* before, float t, const f
     glUniformMatrix4fv(s_uShadowMvp, 1, GL_FALSE, m);
     glBindVertexArray(s_vao3d);
     glBindBuffer(GL_ARRAY_BUFFER, s_vbo3d);
+    attribs3();
     int kind = 0;
     bool inTarget = false;
     for (const Cmd& c : f.cmds) {
@@ -1288,19 +1676,68 @@ static void rain_mask_pass(const Frame& f, const Frame* before, float t, const f
         else if (c.op == Op::TargetEnd) inTarget = false;
         else if (c.op == Op::Begin3D) kind = c.i;
         else if (c.op == Op::End3D) kind = 0;
-        else if (c.op == Op::Mesh && kind == (int)hal::gs::View::Map && !inTarget && c.count > 0) {
+        else if (c.op == Op::Mesh && c.meshKind != 2 && kind == (int)hal::gs::View::Map && !inTarget && c.count > 0) {
             float lo[3], hi[3];
             mesh_box(c, before, lo, hi);
             if (lo[0] <= hi[0] && box_outside(lo, hi, m, 1.0f))
                 continue;
-            const Vertex3* v = verts3(f, c, before, t);
             glBindTexture(GL_TEXTURE_2D, c.tex);
-            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
+            if (c.meshKind == 1) {
+                MeshCacheEntry* e = ensure_static(c.cacheKey, c.tex,
+                                                  (const hal::gs::Vtx3*)c.src, c.count);
+                if (!e) continue;
+                glBindVertexArray(e->vao);
+            } else {
+                const Vertex3* v = verts3(f, c, before, t);
+                glBindVertexArray(s_vao3d);
+                glBindBuffer(GL_ARRAY_BUFFER, s_vbo3d);
+                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
+                stats_buf((size_t)c.count * sizeof(Vertex3));
+            }
             glDrawArrays(gl_prim(c.prim), 0, c.count);
         }
     }
     glDepthFunc(GL_LEQUAL);
     glEnable(GL_BLEND);
+}
+
+
+// The modern-lighting uniforms for this play, computed once in
+// lighting_begin and uploaded lazily to whichever 3D program (plain or
+// skinned) a view actually draws with.
+struct LitUniforms {
+    float rain[4] = {}, rainMat[16] = {};
+    float shadowParams[4] = {}, shadowMat[16] = {}, sunDir[4] = {}, bump[4] = {}, unbake[4] = {};
+    float ambient[3] = {}, sunCol[3] = {}, eye[3] = {};
+    float lShadowMat[4 * 16] = {};
+    int lShadowN = 0, lights = 0;
+    float lightPos[16][4] = {}, lightCol[16][3] = {};
+};
+static LitUniforms s_litU;
+static void ensure_lighting(FsLocs& L) {
+    if (!L.lightDirty)
+        return;
+    L.lightDirty = false;
+    if (!s_litFrame)
+        return;
+    glUniform4fv(L.rain, 1, s_litU.rain);
+    glUniformMatrix4fv(L.rainMat, 1, GL_FALSE, s_litU.rainMat);
+    glUniform4fv(L.shadowParams, 1, s_litU.shadowParams);
+    glUniformMatrix4fv(L.shadowMat, 1, GL_FALSE, s_litU.shadowMat);
+    glUniform4fv(L.sunDir, 1, s_litU.sunDir);
+    glUniform4fv(L.bump, 1, s_litU.bump);
+    glUniform4fv(L.unbake, 1, s_litU.unbake);
+    glUniform3fv(L.ambient, 1, s_litU.ambient);
+    glUniform3fv(L.sunCol, 1, s_litU.sunCol);
+    glUniform3fv(L.eye, 1, s_litU.eye);
+    if (s_litU.lShadowN > 0)
+        glUniformMatrix4fv(L.lShadowMat, s_litU.lShadowN, GL_FALSE, s_litU.lShadowMat);
+    glUniform1i(L.lShadowN, s_litU.lShadowN);
+    if (s_litU.lights > 0) {
+        glUniform4fv(L.lightPos, s_litU.lights, &s_litU.lightPos[0][0]);
+        glUniform3fv(L.lightCol, s_litU.lights, &s_litU.lightCol[0][0]);
+    }
+    glUniform1i(L.lights, s_litU.lights);
 }
 
 // Before a list is played: the shadow map, and what the 3D program needs to
@@ -1348,43 +1785,47 @@ static void lighting_begin(const Frame& f, const Frame* before, float t) {
         rain_matrix(f.world.focus, rainMat);
         rain_mask_pass(f, before, t, rainMat);
     }
-    glUseProgram(s_program3d);
-    glUniform4f(s_uRain, rain, wet, (float)(s_weatherClock / 30.0), 0.0f);
-    glUniformMatrix4fv(s_uRainMat, 1, GL_FALSE, rainMat);
+    s_litU = LitUniforms{};
+    s_litU.rain[0] = rain; s_litU.rain[1] = wet;
+    s_litU.rain[2] = (float)(s_weatherClock / 30.0);
+    memcpy(s_litU.rainMat, rainMat, sizeof rainMat);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, s_rainTex);
     glActiveTexture(GL_TEXTURE0);
     const float sun = (f.world.sunColour[0] * 0.3f + f.world.sunColour[1] * 0.59f + f.world.sunColour[2] * 0.11f) *
                       (1.0f - 0.7f * rain);         // (overcast: the sun's shadows fade)
-    glUniform4f(s_uShadowParams, s_light.shadowStrength * (sun > 1.0f ? 1.0f : sun < 0.0f ? 0.0f : sun),
-                shadows ? 1.0f : 0.0f, 1.0f / (float)s_light.shadowSize,
-                s_light.modelShadow);
-    glUniformMatrix4fv(s_uShadowMat, 1, GL_FALSE, m);
-    glUniform4f(s_uSunDir, f.world.sun[0], f.world.sun[1], f.world.sun[2], sun > 1.0f ? 1.0f : sun < 0.0f ? 0.0f : sun);
-    glUniform4f(s_uBump, s_light.bump, s_light.bumpDepth, s_light.characterBump, s_light.groundWarp);
+    s_litU.shadowParams[0] = s_light.shadowStrength * (sun > 1.0f ? 1.0f : sun < 0.0f ? 0.0f : sun);
+    s_litU.shadowParams[1] = shadows ? 1.0f : 0.0f;
+    s_litU.shadowParams[2] = 1.0f / (float)s_light.shadowSize;
+    s_litU.shadowParams[3] = s_light.modelShadow;
+    memcpy(s_litU.shadowMat, m, sizeof m);
+    s_litU.sunDir[0] = f.world.sun[0]; s_litU.sunDir[1] = f.world.sun[1];
+    s_litU.sunDir[2] = f.world.sun[2];
+    s_litU.sunDir[3] = sun > 1.0f ? 1.0f : sun < 0.0f ? 0.0f : sun;
+    s_litU.bump[0] = s_light.bump; s_litU.bump[1] = s_light.bumpDepth;
+    s_litU.bump[2] = s_light.characterBump; s_litU.bump[3] = s_light.groundWarp;
     {
         // Only by day and out of doors: a night map's painted light holds its
         // lanterns' pools (relit, the night went flat and bright — its light
         // numbers are the day's), and interiors have no sun to speak of.
         const float share = f.world.ambience && !f.world.indoors && !f.world.night ? 1.0f : 0.0f;
         const float block = s_light.shadowStrength / 0.55f;
-        glUniform4f(s_uUnbake, s_light.unbake * share, s_light.unbakeExposure, block > 1.0f ? 1.0f : block, 0.0f);
+        s_litU.unbake[0] = s_light.unbake * share;
+        s_litU.unbake[1] = s_light.unbakeExposure;
+        s_litU.unbake[2] = block > 1.0f ? 1.0f : block;
     }
-    glUniform3fv(s_uAmbient, 1, f.world.ambient);
-    glUniform3fv(s_uSunCol, 1, f.world.sunColour);
+    memcpy(s_litU.ambient, f.world.ambient, sizeof s_litU.ambient);
+    memcpy(s_litU.sunCol, f.world.sunColour, sizeof s_litU.sunCol);
     {
         const float* v = f.world.view;
-        float eye[3];
         for (int k = 0; k < 3; k++)
-            eye[k] = -(v[12] * v[k * 4] + v[13] * v[k * 4 + 1] + v[14] * v[k * 4 + 2]);
-        glUniform3fv(s_uEye, 1, eye);
+            s_litU.eye[k] = -(v[12] * v[k * 4] + v[13] * v[k * 4 + 1] + v[14] * v[k * 4 + 2]);
     }
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, shadows ? s_shadowTex : s_noShadowTex);
     glActiveTexture(GL_TEXTURE0);
     // The sixteen point lights nearest the middle of the view.
     int n = 0;
-    glUniform1i(s_uLShadowN, 0);
     if (s_light.lanterns) {
         const float* v = f.world.view;
         float centre[3];
@@ -1423,29 +1864,22 @@ static void lighting_begin(const Frame& f, const Frame* before, float t) {
             for (int i = 0; i < shadowed; i++)
                 lantern_matrix(&f.world.lights[(size_t)nearest[(size_t)i].second * 8], f.world.focus, ms + i * 16);
             lantern_pass(f, before, t, ms, shadowed);
-            glUseProgram(s_program3d);
-            glUniformMatrix4fv(s_uLShadowMat, shadowed, GL_FALSE, ms);
+            memcpy(s_litU.lShadowMat, ms, sizeof(float) * 16 * (size_t)shadowed);
             glActiveTexture(GL_TEXTURE2);
             glBindTexture(GL_TEXTURE_2D_ARRAY, s_lanternTex);
             glActiveTexture(GL_TEXTURE0);
-            glUniform1i(s_uLShadow, 2);
         }
-        glUniform1i(s_uLShadowN, shadowed);
-        float pos[16][4], col[16][3];
+        s_litU.lShadowN = shadowed;
         for (; n < 16 && n < (int)nearest.size(); n++) {
             const float* l = &f.world.lights[(size_t)nearest[(size_t)n].second * 8];
-            pos[n][0] = l[0]; pos[n][1] = l[1]; pos[n][2] = l[2];
-            pos[n][3] = l[3] * s_light.lanternRadius / 5.0f;
+            s_litU.lightPos[n][0] = l[0]; s_litU.lightPos[n][1] = l[1]; s_litU.lightPos[n][2] = l[2];
+            s_litU.lightPos[n][3] = l[3] * s_light.lanternRadius / 5.0f;
             for (int k = 0; k < 3; k++)
-                col[n][k] = l[4 + k] * s_light.lanternStrength;
-        }
-        if (n > 0) {
-            glUniform4fv(s_uLightPos, n, &pos[0][0]);
-            glUniform3fv(s_uLightCol, n, &col[0][0]);
+                s_litU.lightCol[n][k] = l[4 + k] * s_light.lanternStrength;
         }
     }
-    glUniform1i(s_uLights, n);
-    glUseProgram(s_program);
+    s_litU.lights = n;
+    s_locs3d.lightDirty = s_locsSkin.lightDirty = true;
 }
 
 // The world is drawn: occlusion, glow and grade, through a copy.
@@ -2032,25 +2466,57 @@ static const Vertex3* verts3(const Frame& f, const Cmd& c, const Frame* before, 
     return s_tmp3.data();
 }
 
+// The current 3D view's uniforms, uploaded lazily to whichever program
+// (plain or skinned) first draws in the view.
+static float s_viewMvp[16] = {}, s_viewXScale = 1.0f, s_viewFog[4] = {}, s_viewFogColor[3] = {};
+static int s_viewKind = 0;
+static float s_alphaRef3dVal = 0.5f;
 static void state_3d(const float* mvp, float xscale, int kind = 0) {
     s_viewDist = kind == (int)hal::gs::View::Map || kind == (int)hal::gs::View::Model;
     dist_buffers(s_viewDist);
-    glUseProgram(s_program3d);
-    glUniform1i(s_uKind, s_litFrame && !s_inTarget ? kind : 0);
-    glUniformMatrix4fv(s_uMvp, 1, GL_FALSE, mvp);  // row-major, row-vector = column-major, column-vector
-    glUniform1f(s_uXScale, xscale);
-    glUniform1f(s_uAlphaRef3d, 0.5f);
-    glUniform4fv(s_uFog, 1, s_fog);
-    glUniform3fv(s_uFogColor, 1, s_fogColor);
-    glBindVertexArray(s_vao3d);
-    glBindBuffer(GL_ARRAY_BUFFER, s_vbo3d);
-    glEnable(GL_DEPTH_TEST);
+    memcpy(s_viewMvp, mvp, sizeof s_viewMvp);
+    s_viewXScale = xscale;
+    s_viewKind = s_litFrame && !s_inTarget ? kind : 0;
+    memcpy(s_viewFog, s_fog, sizeof s_viewFog);
+    memcpy(s_viewFogColor, s_fogColor, sizeof s_viewFogColor);
+    s_alphaRef3dVal = 0.5f;
+    s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
+    set_depth_test(true);
     glDepthFunc(GL_LEQUAL);
-    glDepthMask(GL_TRUE);
+    set_depth_mask(true);
     // (One depth buffer for the whole frame, cleared when it begins:
     // everything hides and is hidden by everything else, whoever draws it.)
 }
+// Make `prog` current with the view + lighting uniforms it is missing.
+// Returns its locations.
+static FsLocs& ensure_prog3d(GLuint prog, FsLocs& L) {
+    use_program(prog);
+    if (L.viewDirty) {
+        L.viewDirty = false;
+        glUniform1i(L.kind, s_viewKind);
+        // row-major, row-vector = column-major, column-vector
+        glUniformMatrix4fv(L.mvp, 1, GL_FALSE, s_viewMvp);
+        glUniform1f(L.xscale, s_viewXScale);
+        glUniform4fv(L.fog, 1, s_viewFog);
+        glUniform3fv(L.fogColor, 1, s_viewFogColor);
+    }
+    ensure_lighting(L);
+    if (L.alphaRefSet != s_alphaRef3dVal) {
+        glUniform1f(L.alphaRef, s_alphaRef3dVal);
+        L.alphaRefSet = s_alphaRef3dVal;
+    }
+    return L;
+}
+static void set_cutout(FsLocs& L, int v) {
+    if (L.cutoutSet != v) {
+        glUniform1i(L.cutout, v);
+        L.cutoutSet = v;
+    }
+}
 static void bias(int steps) {
+    if (s_stateBias == steps)
+        return;
+    s_stateBias = steps;
     if (steps == 0) {
         glDisable(GL_POLYGON_OFFSET_FILL);
     } else {
@@ -2061,17 +2527,16 @@ static void bias(int steps) {
 static void overlay(bool on) {
     s_overlayOn = on;
     dist_buffers(s_viewDist && !on);    // (a blended overlay hides nothing: no distance)
-    glDepthMask(on ? GL_FALSE : GL_TRUE);
-    glUniform1f(s_uAlphaRef3d, on ? 0.02f : 0.5f);
+    set_depth_mask(!on);
+    s_alphaRef3dVal = on ? 0.02f : 0.5f;
 }
 static void state_2d() {
     s_viewDist = false;
     bias(0);
     overlay(false);
-    glDisable(GL_DEPTH_TEST);
-    glUseProgram(s_program);
-    glBindVertexArray(s_vao);
-    glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+    set_depth_test(false);
+    use_program(s_program);
+    bind_vao(s_vao);
 }
 
 // Plays a frame's list into the frame buffer.  With `before` and t < 1: the
@@ -2142,6 +2607,60 @@ static bool culled(const Cmd& c, const Frame* before) {
     return false;
 }
 
+
+// Upload a skinned draw's pose (bones UBO + light uniforms), once per pose
+// per play.  Between pictures the pose is lerped from the matching draw of
+// the frame before, like the vertices used to be.
+static long long s_lastSkinPose = -1;
+static void upload_skin_pose(const Frame& f, const Cmd& c, const Frame* before, float t) {
+    const long long key = ((long long)c.i << 1) | (before != nullptr && c.lerp ? 1 : 0);
+    if (key == s_lastSkinPose)
+        return;
+    s_lastSkinPose = key;
+    const SkinPose& pose = f.skins[(size_t)c.i];
+    static float bones[56][16];
+    hal::gs::SkinLight light = pose.light;
+    if (before != nullptr && c.lerp && c.match >= 0) {
+        const Cmd& o = before->cmds[(size_t)c.match];
+        if (o.meshKind == 2 && o.i >= 0 && o.i < (int)before->skins.size()) {
+            const SkinPose& a = before->skins[(size_t)o.i];
+            for (int i = 0; i < 56; i++)
+                for (int k = 0; k < 16; k++)
+                    bones[i][k] = mix(a.bones[i][k], pose.bones[i][k], t);
+            for (int i = 0; i < 3; i++) {
+                for (int k = 0; k < 3; k++) {
+                    light.dir[i][k] = mix(a.light.dir[i][k], light.dir[i][k], t);
+                    light.colour[i][k] = mix(a.light.colour[i][k], light.colour[i][k], t);
+                }
+                light.ambient[i] = mix(a.light.ambient[i], light.ambient[i], t);
+                light.tint[i] = mix(a.light.tint[i], light.tint[i], t);
+            }
+        } else {
+            memcpy(bones, pose.bones, sizeof bones);
+        }
+    } else {
+        memcpy(bones, pose.bones, sizeof bones);
+    }
+    glBindBuffer(GL_UNIFORM_BUFFER, s_boneUbo);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof bones, bones, GL_STREAM_DRAW);
+    stats_buf(sizeof bones);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, s_boneUbo);
+    glUniform1i(s_locsSkin.boneCount, pose.boneCount);
+    glUniform3fv(s_locsSkin.skinAmbient, 1, light.ambient);
+    glUniform3fv(s_locsSkin.skinTint, 1, light.tint);
+    glUniform3fv(s_locsSkin.skinDir, 3, &light.dir[0][0]);
+    glUniform3fv(s_locsSkin.skinColour, 3, &light.colour[0][0]);
+}
+static void stats_draw(int kind, int count) {
+    s_stats.draws++;
+    s_stats.verts += count;
+    // kind: View enum (Other=0, Sky=1, Map=2, Model=3) -> map/model/sky/other
+    const int slot = kind == (int)hal::gs::View::Map ? 0
+                   : kind == (int)hal::gs::View::Model ? 1
+                   : kind == (int)hal::gs::View::Sky ? 2 : 3;
+    s_stats.kindDraws[slot]++;
+}
+
 static void play(const Frame& f, const Frame* before, float t) {
     s_playEyeSet = f.world.set;
     if (f.world.set) {
@@ -2153,6 +2672,8 @@ static void play(const Frame& f, const Frame* before, float t) {
     static const float kNoFog[4] = {0, 0, 0, 0};
     const bool scaled = s_physH != s_height;
     lighting_begin(f, before, t);
+    state_reset();          // lighting/shadow passes changed GL state freely
+    s_lastSkinPose = -1;
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glViewport(0, 0, s_physW, s_physH);
     state_2d();
@@ -2187,15 +2708,25 @@ static void play(const Frame& f, const Frame* before, float t) {
                 apply_blend(d.blend);               // (as the map drew it)
             bias(d.bias);
             overlay(true);
-            const Vertex3* v = verts3(f, *d.c, before, t);
-            glBindTexture(GL_TEXTURE_2D, d.c->tex);
-            glUniform1i(s_uCutout, 0);
-            if (d.c->tex != s_white) {
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
+            bind_tex(d.c->tex);
+            set_cutout(L, 0);
+            set_wrap(d.c->tex, GL_REPEAT);
+            if (d.c->meshKind == 1) {
+                MeshCacheEntry* e = ensure_static(d.c->cacheKey, d.c->tex,
+                                                  (const hal::gs::Vtx3*)d.c->src, d.c->count);
+                if (!e) continue;
+                s_stats.staticHits++;
+                s_stats.staticSavedKB += (double)e->bytes / 1024.0;
+                bind_vao(e->vao);
+                glDrawArrays(gl_prim(d.c->prim), 0, d.c->count);
+            } else {
+                const Vertex3* v = verts3(f, *d.c, before, t);
+                GLuint buf = fresh_vbo3(v, d.c->count);
+                glDrawArrays(gl_prim(d.c->prim), 0, d.c->count);
+                drop_fresh(buf);
             }
-            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)d.c->count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
-            glDrawArrays(gl_prim(d.c->prim), 0, d.c->count);
+            stats_draw((int)hal::gs::View::Map, d.c->count);
         }
         deferred.clear();
         if (curBlend >= 0)
@@ -2212,7 +2743,7 @@ static void play(const Frame& f, const Frame* before, float t) {
         switch (c.op) {
         case Op::FrameBegin:
             glClearColor(c.f[0], c.f[1], c.f[2], c.f[3]);
-            glDepthMask(GL_TRUE);
+            set_depth_mask(true);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             if (s_writeDist && !s_inTarget) {
                 static const float kNothing[4] = {1e9f, 1e9f, 1e9f, 1e9f};
@@ -2231,6 +2762,7 @@ static void play(const Frame& f, const Frame* before, float t) {
             break;
         case Op::AlphaRef:
             s_alphaRef = (float)c.i / 128.0f;
+            use_program(s_program);
             glUniform1f(s_uAlphaRef, s_alphaRef);
             break;
         case Op::Fog:
@@ -2239,9 +2771,9 @@ static void play(const Frame& f, const Frame* before, float t) {
             break;
         case Op::Draw2D: {
             const Vertex* v = verts2(f, c, before, t);
-            glBindTexture(GL_TEXTURE_2D, c.tex);
-            glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
-            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex)), v, GL_STREAM_DRAW);
+            use_program(s_program);
+            bind_tex(c.tex);
+            GLuint freshBuf = fresh_vbo2(v, c.count);
             // A sprite drawn larger than life must not take in the texels
             // next to it on its sheet.
             const bool rect = scaled && (c.flags & kUvRect) != 0;
@@ -2253,14 +2785,16 @@ static void play(const Frame& f, const Frame* before, float t) {
                 glUniform4f(s_uUvRect, lo[0], lo[1], hi[0], hi[1]);
             }
             if (c.flags & kHasZ) {
-                glEnable(GL_DEPTH_TEST);
+                set_depth_test(true);
                 glDepthFunc(GL_LEQUAL);
-                glDepthMask(GL_TRUE);
+                set_depth_mask(true);
                 glUniform1f(s_uDepth, (float)((double)(0xFFFFFFu - (c.z & 0xFFFFFFu)) / 16777215.0));
             }
             glDrawArrays(gl_prim(c.prim), 0, c.count);
+            stats_draw((int)hal::gs::View::Other, c.count);
+            drop_fresh(freshBuf);
             if (c.flags & kHasZ)
-                glDisable(GL_DEPTH_TEST);
+                set_depth_test(false);
             if (rect)
                 glUniform4f(s_uUvRect, -1e9f, -1e9f, 1e9f, 1e9f);
             break;
@@ -2268,13 +2802,17 @@ static void play(const Frame& f, const Frame* before, float t) {
         case Op::DrawDepth: {
             const Vertex3* v = verts3(f, c, before, t);
             state_3d(kIdentity, 1.0f);
-            glUniform4fv(s_uFog, 1, kNoFog);
+            memcpy(s_viewFog, kNoFog, sizeof s_viewFog);
+            s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
             overlay(true);
-            glBindTexture(GL_TEXTURE_2D, c.tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
+            FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
+            set_cutout(L, 0);
+            bind_tex(c.tex);
+            set_wrap(c.tex, GL_CLAMP_TO_EDGE);
+            GLuint buf = fresh_vbo3(v, c.count);
             glDrawArrays(gl_prim(c.prim), 0, c.count);
+            stats_draw((int)hal::gs::View::Other, c.count);
+            drop_fresh(buf);
             state_2d();
             break;
         }
@@ -2295,6 +2833,7 @@ static void play(const Frame& f, const Frame* before, float t) {
         case Op::Mesh: {
             if (culled(c, before)) {
                 s_culled++;
+                s_stats.culled++;
                 break;
             }
             s_drawn++;
@@ -2307,25 +2846,53 @@ static void play(const Frame& f, const Frame* before, float t) {
                 deferred.push_back(d);
                 break;
             }
-            const Vertex3* v = verts3(f, c, before, t);
-            glBindTexture(GL_TEXTURE_2D, c.tex);
             const bool cutout = !s_overlayOn && s_cutout.count(c.tex);
-            glUniform1i(s_uCutout, cutout ? 1 : 0);
-            if (c.tex != s_white) {     // model textures tile
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            GLuint freshBuf = 0;
+            FsLocs* Lp = nullptr;
+            if (c.meshKind == 2) {
+                // GPU-skinned: persistent local verts, pose in the UBO.
+                MeshCacheEntry* e = ensure_skin(c.cacheKey, c.tex,
+                                                (const hal::gs::SkinVtx*)c.src, c.count);
+                if (!e)
+                    break;
+                s_stats.skinHits++;
+                s_stats.skinDraws++;
+                Lp = &ensure_prog3d(s_programSkin, s_locsSkin);
+                upload_skin_pose(f, c, before, t);
+                glUniform1i(s_locsSkin.skinTextured, c.tex != s_white ? 1 : 0);
+                bind_vao(e->vao);
+            } else if (c.meshKind == 1) {
+                MeshCacheEntry* e = ensure_static(c.cacheKey, c.tex,
+                                                  (const hal::gs::Vtx3*)c.src, c.count);
+                if (!e)
+                    break;
+                s_stats.staticHits++;
+                s_stats.staticSavedKB += (double)e->bytes / 1024.0;
+                Lp = &ensure_prog3d(s_program3d, s_locs3d);
+                bind_vao(e->vao);
+            } else {
+                Lp = &ensure_prog3d(s_program3d, s_locs3d);
+                const Vertex3* v = verts3(f, c, before, t);
+                freshBuf = fresh_vbo3(v, c.count);
             }
-            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
+            bind_tex(c.tex);
+            set_wrap(c.tex, GL_REPEAT);     // model textures tile
+            set_cutout(*Lp, cutout ? 1 : 0);
             glDrawArrays(gl_prim(c.prim), 0, c.count);
+            stats_draw(s_playKind, c.count);
             if (cutout) {
                 // The fringe: blended over what is there now, hiding nothing —
                 // whatever lies behind and comes later simply draws over it.
-                glUniform1i(s_uCutout, 2);
+                set_cutout(*Lp, 2);
                 overlay(true);
+                ensure_prog3d(c.meshKind == 2 ? s_programSkin : s_program3d, *Lp);
                 glDrawArrays(gl_prim(c.prim), 0, c.count);
+                stats_draw(s_playKind, c.count);
                 overlay(false);
-                glUniform1i(s_uCutout, 0);
+                set_cutout(*Lp, 0);
             }
+            if (freshBuf)
+                drop_fresh(freshBuf);
             break;
         }
         case Op::End3D:
@@ -2339,7 +2906,7 @@ static void play(const Frame& f, const Frame* before, float t) {
             overlay(c.i != 0);
             break;
         case Op::Grab:
-            glBindTexture(GL_TEXTURE_2D, s_grabTex);
+            bind_tex(s_grabTex);
             if (s_grabW != s_physW || s_grabH != s_physH) {
                 s_grabW = s_physW;
                 s_grabH = s_physH;
@@ -2360,10 +2927,12 @@ static void play(const Frame& f, const Frame* before, float t) {
             }
             glBindFramebuffer(GL_FRAMEBUFFER, s_targetFbo);
             glViewport(0, 0, c.i, c.i);
-            glDepthMask(GL_TRUE);
+            set_depth_mask(true);
             glClearColor(0.f, 0.f, 0.f, 0.f);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             glDisable(GL_BLEND);
+            s_stateBlendOn = false;
+            s_stateBlendMode = -1;
             s_fogBeforeTarget = s_fog[3];
             s_fog[3] = 0.0f;
             s_inTarget = true;
@@ -2373,12 +2942,15 @@ static void play(const Frame& f, const Frame* before, float t) {
                 dust_pass(f, before, t);
                 rain_pass(f, before, t);
                 post_pass(f);
+                state_reset();
                 state_2d();
             }
             break;
         case Op::TargetEnd:
             s_fog[3] = s_fogBeforeTarget;
             glEnable(GL_BLEND);
+            s_stateBlendOn = true;
+            s_stateBlendMode = -1;
             glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
             glViewport(0, 0, s_physW, s_physH);
             s_inTarget = false;
@@ -2396,7 +2968,8 @@ static void play(const Frame& f, const Frame* before, float t) {
 // halfway to the other.)
 static u64 key_of(const Cmd& c) {
     return ((u64)c.op << 56) ^ ((u64)c.prim << 48) ^ ((u64)(u32)c.count << 20) ^ (u64)c.tex * 0x9E3779B97F4A7C15ull ^
-           (u64)c.who * 0xC2B2AE3D27D4EB4Full;
+           (u64)c.who * 0xC2B2AE3D27D4EB4Full ^ (u64)c.cacheKey * 0x165667919E3779F9ull ^
+           ((u64)c.meshKind << 8);
 }
 static bool has_verts(Op op) { return op == Op::Draw2D || op == Op::DrawDepth || op == Op::Mesh; }
 static void index_frame(Frame& f) {
@@ -2459,6 +3032,11 @@ static void pair_frames(Frame& f, const Frame& p) {
             continue;
         c.match = (int)it->second[nth];
         const Cmd& o = p.cmds[(size_t)c.match];
+        if (c.meshKind != 0) {
+            // Static: same verts, nothing to lerp.  Skinned: the pose lerps
+            // (decided per view below); local verts are identical by key.
+            continue;
+        }
         if (c.op == Op::Draw2D) {
             if ((c.flags & kHasZ) != (o.flags & kHasZ))
                 continue;
@@ -2515,7 +3093,23 @@ static void pair_frames(Frame& f, const Frame& p) {
             bool ok = true, uv = true;
             const int picks[3] = {0, c.count / 2, c.count - 1};
             const int kind = f.cmds[b].i;
-            if (world) {
+            if (c.meshKind != 0) {
+                // Cached kinds: no pool verts to test.  A skinned mesh lerps
+                // its pose if its box centre moved less than a unit (the
+                // same jump test, on the box); a static mesh never lerps.
+                if (c.meshKind == 2) {
+                    ok = !cut;
+                    if (ok && world && kind != (int)hal::gs::View::Sky && kind != (int)hal::gs::View::Map)
+                        for (int k = 0; k < 3 && ok; k++) {
+                            const float ca = (p.cmds[(size_t)c.match].f[k] + p.cmds[(size_t)c.match].f[3 + k]) * 0.5f;
+                            const float cb = (c.f[k] + c.f[3 + k]) * 0.5f;
+                            ok = fabsf(ca - cb) <= kJumpWorld;
+                        }
+                } else {
+                    ok = false;
+                }
+                uv = true;
+            } else if (world) {
                 ok = !cut;
                 if (ok && kind != (int)hal::gs::View::Sky && kind != (int)hal::gs::View::Map)
                     for (int k = 0; k < 3 && ok; k++) {
@@ -2531,7 +3125,7 @@ static void pair_frames(Frame& f, const Frame& p) {
                         ok = fabsf(sa[0] - sb[0]) <= kJump3D && fabsf(sa[1] - sb[1]) <= kJump3D;
                 }
             }
-            for (int i = 0; i < c.count && uv; i++)
+            for (int i = 0; c.meshKind == 0 && i < c.count && uv; i++)
                 uv = fabsf(a[i].u - v[i].u) <= 0.5f && fabsf(a[i].v - v[i].v) <= 0.5f;
             tested++;
             failed += !ok;
@@ -2707,40 +3301,78 @@ void init(int width, int height, const char* title) {
     glLinkProgram(s_program3d);
     glDeleteShader(vs3);
     glDeleteShader(fs3);
-    glUseProgram(s_program3d);
-    s_uMvp = glGetUniformLocation(s_program3d, "uMvp");
-    s_uXScale = glGetUniformLocation(s_program3d, "uXScale");
-    s_uAlphaRef3d = glGetUniformLocation(s_program3d, "uAlphaRef");
-    s_uFog = glGetUniformLocation(s_program3d, "uFog");
-    s_uFogColor = glGetUniformLocation(s_program3d, "uFogColor");
-    glUniform1i(glGetUniformLocation(s_program3d, "uTex"), 0);
-    glUniform1f(s_uXScale, 1.0f);
-    s_uKind = glGetUniformLocation(s_program3d, "uKind");
-    s_uCutout = glGetUniformLocation(s_program3d, "uCutout");
-    s_uShadowMat = glGetUniformLocation(s_program3d, "uShadowMat");
-    s_uShadowParams = glGetUniformLocation(s_program3d, "uShadowParams");
-    s_uSunDir = glGetUniformLocation(s_program3d, "uSunDir");
-    s_uBump = glGetUniformLocation(s_program3d, "uBump");
-    s_uUnbake = glGetUniformLocation(s_program3d, "uUnbake");
-    s_uLShadow = glGetUniformLocation(s_program3d, "uLShadow");
-    s_uLShadowMat = glGetUniformLocation(s_program3d, "uLShadowMat");
-    s_uLShadowN = glGetUniformLocation(s_program3d, "uLShadowN");
-    s_uRain = glGetUniformLocation(s_program3d, "uRain");
-    s_uRainMat = glGetUniformLocation(s_program3d, "uRainMat");
-    s_uRainMask = glGetUniformLocation(s_program3d, "uRainMask");
-    glUseProgram(s_program3d);
-    glUniform1i(s_uRainMask, 3);        // (its own unit)
-    glUniform1i(s_uLShadow, 2);         // (its own unit, always: a 2D-array shadow sampler)
-    glUniform1i(s_uLShadowN, 0);
-    s_uAmbient = glGetUniformLocation(s_program3d, "uAmbient");
-    s_uSunCol = glGetUniformLocation(s_program3d, "uSunCol");
-    s_uEye = glGetUniformLocation(s_program3d, "uEye");
-    s_uLights = glGetUniformLocation(s_program3d, "uLights");
-    s_uLightPos = glGetUniformLocation(s_program3d, "uLightPos");
-    s_uLightCol = glGetUniformLocation(s_program3d, "uLightCol");
-    glUniform1i(glGetUniformLocation(s_program3d, "uShadow"), 1);
-    glUniform1i(s_uKind, 0);
-    glUniform1i(s_uLights, 0);
+    {
+        const auto get_locs = [](GLuint prog, FsLocs& L, bool skin) {
+            glUseProgram(prog);
+            L.mvp = glGetUniformLocation(prog, "uMvp");
+            L.xscale = glGetUniformLocation(prog, "uXScale");
+            L.alphaRef = glGetUniformLocation(prog, "uAlphaRef");
+            L.fog = glGetUniformLocation(prog, "uFog");
+            L.fogColor = glGetUniformLocation(prog, "uFogColor");
+            glUniform1i(glGetUniformLocation(prog, "uTex"), 0);
+            glUniform1f(L.xscale, 1.0f);
+            L.kind = glGetUniformLocation(prog, "uKind");
+            L.cutout = glGetUniformLocation(prog, "uCutout");
+            L.shadowMat = glGetUniformLocation(prog, "uShadowMat");
+            L.shadowParams = glGetUniformLocation(prog, "uShadowParams");
+            L.sunDir = glGetUniformLocation(prog, "uSunDir");
+            L.bump = glGetUniformLocation(prog, "uBump");
+            L.unbake = glGetUniformLocation(prog, "uUnbake");
+            L.lShadow = glGetUniformLocation(prog, "uLShadow");
+            L.lShadowMat = glGetUniformLocation(prog, "uLShadowMat");
+            L.lShadowN = glGetUniformLocation(prog, "uLShadowN");
+            L.rain = glGetUniformLocation(prog, "uRain");
+            L.rainMat = glGetUniformLocation(prog, "uRainMat");
+            L.rainMask = glGetUniformLocation(prog, "uRainMask");
+            glUniform1i(L.rainMask, 3);        // (its own unit)
+            glUniform1i(L.lShadow, 2);         // (its own unit, always: a 2D-array shadow sampler)
+            glUniform1i(L.lShadowN, 0);
+            L.ambient = glGetUniformLocation(prog, "uAmbient");
+            L.sunCol = glGetUniformLocation(prog, "uSunCol");
+            L.eye = glGetUniformLocation(prog, "uEye");
+            L.lights = glGetUniformLocation(prog, "uLights");
+            L.lightPos = glGetUniformLocation(prog, "uLightPos");
+            L.lightCol = glGetUniformLocation(prog, "uLightCol");
+            glUniform1i(glGetUniformLocation(prog, "uShadow"), 1);
+            glUniform1i(L.kind, 0);
+            glUniform1i(L.lights, 0);
+            if (skin) {
+                L.boneCount = glGetUniformLocation(prog, "uBoneCount");
+                L.skinTextured = glGetUniformLocation(prog, "uSkinTextured");
+                L.skinAmbient = glGetUniformLocation(prog, "uSkinAmbient");
+                L.skinTint = glGetUniformLocation(prog, "uSkinTint");
+                L.skinDir = glGetUniformLocation(prog, "uSkinDir");
+                L.skinColour = glGetUniformLocation(prog, "uSkinColour");
+                const GLuint block = glGetUniformBlockIndex(prog, "Bones");
+                if (block != GL_INVALID_INDEX)
+                    glUniformBlockBinding(prog, block, 0);
+            }
+        };
+        get_locs(s_program3d, s_locs3d, false);
+        // The skinned program: skinning vertex shader, same fragment shader.
+        GLuint vskin = compile(GL_VERTEX_SHADER, kVertexShaderSkin);
+        GLuint fskin = compile(GL_FRAGMENT_SHADER, kFragmentShader3d);
+        s_programSkin = glCreateProgram();
+        glAttachShader(s_programSkin, vskin);
+        glAttachShader(s_programSkin, fskin);
+        glLinkProgram(s_programSkin);
+        glDeleteShader(vskin);
+        glDeleteShader(fskin);
+        {
+            GLint ok = 0;
+            glGetProgramiv(s_programSkin, GL_LINK_STATUS, &ok);
+            if (!ok) {
+                char log[512];
+                glGetProgramInfoLog(s_programSkin, sizeof log, nullptr, log);
+                fprintf(stderr, "[GS] skin program link error: %s\n", log);
+            }
+        }
+        get_locs(s_programSkin, s_locsSkin, true);
+        glGenBuffers(1, &s_boneUbo);
+        glBindBuffer(GL_UNIFORM_BUFFER, s_boneUbo);
+        glBufferData(GL_UNIFORM_BUFFER, 56 * 16 * sizeof(float), nullptr, GL_STREAM_DRAW);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, s_boneUbo);
+    }
     // (Unit 1 always holds a depth texture that compares, as the shadow
     // sampler wants, even when nothing is in shadow.)
     {
@@ -2991,6 +3623,129 @@ static void present() {
     SDL_GL_SwapWindow(s_window);
 }
 
+
+// GPU time via timestamp queries (EXT_disjoint_timer_query on ES, core on
+// desktop GL).  A disjoint event invalidates every interval in flight:
+// check it once per frame before reading any result, range-check the
+// interval, and report gpu=-1 when the driver has no timer — never a
+// garbage number.
+namespace {
+typedef void (*PFN_glGenQueriesEXT)(GLsizei, GLuint*);
+typedef void (*PFN_glDeleteQueriesEXT)(GLsizei, const GLuint*);
+typedef void (*PFN_glQueryCounterEXT)(GLuint, GLenum);
+typedef void (*PFN_glGetQueryObjectivEXT)(GLuint, GLenum, GLint*);
+typedef void (*PFN_glGetQueryObjectui64vEXT)(GLuint, GLenum, unsigned long long*);
+PFN_glGenQueriesEXT pGenQueries = nullptr;
+PFN_glDeleteQueriesEXT pDeleteQueries = nullptr;
+PFN_glQueryCounterEXT pQueryCounter = nullptr;
+PFN_glGetQueryObjectivEXT pGetQueryObjectiv = nullptr;
+PFN_glGetQueryObjectui64vEXT pGetQueryObjectui64v = nullptr;
+bool s_gpuTimerTried = false, s_gpuTimerOk = false;
+struct GpuSlot { GLuint q[2] = {0, 0}; bool pending = false; };
+GpuSlot s_gpuRing[8];
+int s_gpuHead = 0;      // next slot to issue into
+void gpu_timer_init() {
+    if (s_gpuTimerTried)
+        return;
+    s_gpuTimerTried = true;
+    const auto load = [](const char* ext, const char* core) {
+        void* f = SDL_GL_GetProcAddress(ext);
+        return f ? f : SDL_GL_GetProcAddress(core);
+    };
+    pGenQueries = (PFN_glGenQueriesEXT)load("glGenQueriesEXT", "glGenQueries");
+    pDeleteQueries = (PFN_glDeleteQueriesEXT)load("glDeleteQueriesEXT", "glDeleteQueries");
+    pQueryCounter = (PFN_glQueryCounterEXT)load("glQueryCounterEXT", "glQueryCounter");
+    pGetQueryObjectiv = (PFN_glGetQueryObjectivEXT)load("glGetQueryObjectivEXT", "glGetQueryObjectiv");
+    pGetQueryObjectui64v = (PFN_glGetQueryObjectui64vEXT)load("glGetQueryObjectui64vEXT", "glGetQueryObjectui64v");
+    if (!pGenQueries || !pQueryCounter || !pGetQueryObjectiv || !pGetQueryObjectui64v) {
+        printf("[stats] gpu timer unavailable (no disjoint timer query)\n");
+        return;
+    }
+    for (GpuSlot& slot : s_gpuRing)
+        pGenQueries(2, slot.q);
+    s_gpuTimerOk = true;
+}
+void gpu_timer_begin() {
+    gpu_timer_init();
+    if (!s_gpuTimerOk)
+        return;
+    GpuSlot& slot = s_gpuRing[s_gpuHead];
+    if (slot.pending)
+        return;                 // ring full: skip this frame's sample
+    pQueryCounter(slot.q[0], 0x8E28 /* GL_TIMESTAMP_EXT */);
+}
+void gpu_timer_end() {
+    if (!s_gpuTimerOk)
+        return;
+    GpuSlot& slot = s_gpuRing[s_gpuHead];
+    if (slot.pending)
+        return;
+    pQueryCounter(slot.q[1], 0x8E28 /* GL_TIMESTAMP_EXT */);
+    slot.pending = true;
+    s_gpuHead = (s_gpuHead + 1) % 8;
+}
+void gpu_timer_collect() {
+    if (!s_gpuTimerOk)
+        return;
+    GLint disjoint = 0;
+    glGetIntegerv(0x8FBB /* GL_GPU_DISJOINT_EXT */, &disjoint);
+    for (GpuSlot& slot : s_gpuRing) {
+        if (!slot.pending)
+            continue;
+        GLint avail = 0;
+        pGetQueryObjectiv(slot.q[1], 0x8867 /* GL_QUERY_RESULT_AVAILABLE_EXT */, &avail);
+        if (!avail)
+            continue;
+        slot.pending = false;
+        if (disjoint)
+            continue;           // interval invalidated by a disjoint event
+        unsigned long long t0 = 0, t1 = 0;
+        pGetQueryObjectui64v(slot.q[0], 0x8866 /* GL_QUERY_RESULT_EXT */, &t0);
+        pGetQueryObjectui64v(slot.q[1], 0x8866 /* GL_QUERY_RESULT_EXT */, &t1);
+        const double ms = (double)(t1 - t0) / 1.0e6;   // unsigned: modular diff
+        if (ms >= 0.0 && ms <= 1000.0) {
+            s_stats.gpuMs += ms;
+            s_stats.gpuSamples++;
+        }
+    }
+}
+double s_logicStart = 0;
+void stats_tick() {
+    if (!stats_enabled())
+        return;
+    const double now = stats_now();
+    if (s_stats.windowStart == 0) {
+        s_stats.windowStart = now;
+        return;
+    }
+    const double elapsed = now - s_stats.windowStart;
+    if (elapsed < 5000.0 || s_stats.frames == 0)
+        return;
+    const double f = (double)s_stats.frames;
+    int core = -1;
+#ifdef __ANDROID__
+    core = sched_getcpu();
+#endif
+    printf("[stats] fps=%.1f frames=%d draws=%.0f culled=%.0f verts=%.0f "
+           "logic=%.1fms play=%.1fms swap=%.1fms gpu=%.1fms core=%d "
+           "buf=%.0f/%.0fKB kinds map=%.0f model=%.0f sky=%.0f other=%.0f "
+           "staticHit=%.0f staticSaved=%.0fKB skinHit=%.0f skinDraws=%.0f "
+           "res=%dx%d\n",
+           s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
+           s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
+           s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
+           s_stats.gpuSamples ? s_stats.gpuMs / s_stats.gpuSamples : -1.0, core,
+           s_stats.bufUploads / f, s_stats.bufKB / f,
+           s_stats.kindDraws[0] / f, s_stats.kindDraws[1] / f,
+           s_stats.kindDraws[2] / f, s_stats.kindDraws[3] / f,
+           s_stats.staticHits / f, s_stats.staticSavedKB / f,
+           s_stats.skinHits / f, s_stats.skinDraws / f, s_physW, s_physH);
+    fflush(stdout);
+    s_stats = Stats{};
+    s_stats.windowStart = now;
+}
+}  // namespace
+
 static int s_refresh = 60;
 // How many pictures to show for one frame of the game.
 static int pictures_per_frame() {
@@ -3024,8 +3779,23 @@ void end_frame() {
         if (left >= 1.0)
             SDL_Delay((Uint32)left);
     };
+    if (stats_enabled() && s_logicStart > 0)
+        s_stats.logicMs += stats_now() - s_logicStart;
     size_frame();
     const int n = pictures_per_frame();
+    const auto timed_play = [&](const Frame* before, float t) {
+        const double a = stats_now();
+        play(s_cur, before, t);
+        s_stats.playMs += stats_now() - a;
+    };
+    const auto timed_present = [&]() {
+        const double a = stats_now();
+        present();
+        s_stats.swapMs += stats_now() - a;
+        s_stats.pictures++;
+    };
+    if (stats_enabled())
+        gpu_timer_begin();
     if (n > 1 && !s_prev.cmds.empty() && !s_cur.cmds.empty()) {
         pair_frames(s_cur, s_prev);
         // Following the display, a picture in between is made for the moment
@@ -3040,7 +3810,7 @@ void end_frame() {
                     break;
                 t = t < 0.0f ? 0.0f : t;
             }
-            play(s_cur, &s_prev, t);
+            timed_play(&s_prev, t);
             if (getenv("WOTS2_SHOT_BETWEEN")) {
                 parse_frame_hooks();
                 if (s_shots.count(s_frame)) {
@@ -3049,11 +3819,11 @@ void end_frame() {
                     write_shot(name);
                 }
             }
-            present();
+            timed_present();
             wait_until(t0 + period * (double)k / (double)n);
         }
     }
-    play(s_cur, nullptr, 1.0f);
+    timed_play(nullptr, 1.0f);
     debug_frame_hooks();
     s_frame++;
 
@@ -3069,7 +3839,12 @@ void end_frame() {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_lastFbo);
     glBlitFramebuffer(0, 0, s_physW, s_physH, 0, 0, s_physW, s_physH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-    present();
+    timed_present();
+    if (stats_enabled()) {
+        gpu_timer_end();
+        gpu_timer_collect();
+        s_stats.frames++;
+    }
     // The game logic is tied to its frame rate (30 fps NTSC, 25 PAL).
     wait_until(t0 + period);
     t0 += period;
@@ -3089,6 +3864,8 @@ void end_frame() {
     }
     // (A frame ended without another begun is shown again as it is.)
     s_cur.clear();
+    s_logicStart = stats_now();
+    stats_tick();
 }
 
 void set_frame_rate(int fps) { s_fps = fps; }
@@ -3235,6 +4012,7 @@ void destroy_texture(u32 tex) {
         return;
     }
     s_cutout.erase(tex);
+    s_texWrap.erase(tex);
     s_dead.push_back(tex);
 }
 
@@ -3437,6 +4215,68 @@ void draw_mesh(u32 tex, const Vtx3* verts, int count, Prim prim) {
     c.count = count;
     c.owner = s_recOwner;
     c.who = s_recWho;
+}
+
+
+void draw_mesh_cached(u32 tex, const Vtx3* verts, int count, Prim prim, unsigned long long cacheKey) {
+    MeshCacheEntry* e = ensure_static(cacheKey, tex, verts, count);
+    if (!own_texture(tex))
+        check_live(tex, "a 3D draw with");
+    Cmd& c = push(Op::Mesh);
+    if (e) {
+        memcpy(c.f, e->lo, sizeof e->lo);
+        memcpy(c.f + 3, e->hi, sizeof e->hi);
+    } else {
+        c.f[0] = 1e30f;   // no box: never culled (upload failed; drawn fresh)
+        c.f[3] = -1e30f;
+    }
+    c.tex = tex ? tex : s_white;
+    c.prim = (u8)prim;
+    c.count = count;
+    c.owner = s_recOwner;
+    c.who = s_recWho;
+    c.meshKind = 1;
+    c.cacheKey = cacheKey;
+    c.src = verts;
+}
+
+void draw_mesh_skinned(u32 tex, const SkinVtx* verts, int count, Prim prim,
+                       unsigned long long cacheKey, const float* pose, int boneCount,
+                       const SkinLight& light, const float* boxLo, const float* boxHi) {
+    ensure_skin(cacheKey, tex, verts, count);
+    if (!own_texture(tex))
+        check_live(tex, "a 3D draw with");
+    // One pose copy per model draw, shared by its batches.
+    int poseIndex = -1;
+    if (!s_cur.skins.empty() && s_cur.skins.back().posePtr == pose &&
+        s_cur.skins.back().boneCount == boneCount &&
+        // The same address can be reused for a different pose within a
+        // frame (stack arrays, freed vectors): verify the contents.
+        memcmp(s_cur.skins.back().bones, pose, (size_t)boneCount * 64) == 0 &&
+        memcmp(&s_cur.skins.back().light, &light, sizeof light) == 0)
+        poseIndex = (int)s_cur.skins.size() - 1;
+    if (poseIndex < 0) {
+        SkinPose sp;
+        sp.boneCount = boneCount < 56 ? boneCount : 56;
+        sp.posePtr = pose;
+        sp.light = light;
+        for (int i = 0; i < sp.boneCount; i++)
+            memcpy(sp.bones[i], pose + (size_t)i * 16, 64);
+        s_cur.skins.push_back(sp);
+        poseIndex = (int)s_cur.skins.size() - 1;
+    }
+    Cmd& c = push(Op::Mesh);
+    memcpy(c.f, boxLo, 3 * sizeof(float));
+    memcpy(c.f + 3, boxHi, 3 * sizeof(float));
+    c.tex = tex ? tex : s_white;
+    c.prim = (u8)prim;
+    c.count = count;
+    c.i = poseIndex;
+    c.owner = s_recOwner;
+    c.who = s_recWho;
+    c.meshKind = 2;
+    c.cacheKey = cacheKey;
+    c.src = verts;
 }
 
 // (Kept as the game gave them — screen positions with a depth each — and

@@ -57,6 +57,7 @@ struct Strip {
 
 struct Model {
     int type = -1;
+    int perfId = 0;   // monotonic per load(): keys the HAL mesh caches
     std::vector<Bone>  bones;
     std::vector<Strip> strips;
     sprites::Sheet     ownTextures;     // textures embedded in the file, if any

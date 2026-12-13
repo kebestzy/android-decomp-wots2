@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 
 namespace model {
 namespace {
@@ -191,6 +192,8 @@ void mul(const float* a, const float* b, float* out) {
 }  // namespace
 
 bool Model::load(const std::vector<u8>& file) {
+    static int nextPerfId = 0;
+    perfId = ++nextPerfId;      // keys the HAL mesh caches (O(1), no hashing)
     fixedBatches.clear();
     fixedBuilt = false;
     if (file.size() < 0x40 || memcmp(file.data(), "A2MF", 4) != 0)
@@ -327,6 +330,132 @@ extern "C" void hle_light_dark() {
 
 namespace model {
 
+
+// ── GPU skinning route (Android performance path) ───────────────────────────
+// A posed, lit model drawn on the CPU re-blends and re-uploads every vertex
+// every frame; that was the largest single CPU cost on the phone.  Here the
+// local-space vertices are gathered into batches once per model load
+// (keyed by the monotonic perfId + batch index — no per-frame hashing) and
+// the HAL blends + lights them in the vertex shader, reproducing the CPU
+// math below exactly.  Desktop keeps the CPU path unless WOTS2_TEST_SKINNING
+// is set (so the shader can be host-tested).
+namespace {
+struct SkinBatch {
+    u32 tex = 0;
+    int bias = 0;
+    bool overlay = false;
+    std::vector<hal::gs::SkinVtx> verts;
+    // Per bone influence: the local box of the points it moves and the
+    // weight range, for a conservative posed culling box.
+    struct BoneBox { int bone; float lo[3], hi[3], wmin, wmax; };
+    std::vector<BoneBox> boxes;
+};
+struct SkinModelCache {
+    const sprites::Sheet* sheet = nullptr;
+    const void* sheetData = nullptr;
+    size_t sheetTextures = 0;
+    int generation = -1;
+    std::vector<SkinBatch> batches;
+};
+std::unordered_map<int, SkinModelCache> g_skinModels;
+
+bool perf_path() {
+#ifdef __ANDROID__
+    static const bool on = getenv("WOTS2_NO_SKIN") == nullptr;
+    return on;
+#else
+    static const bool on = getenv("WOTS2_TEST_SKINNING") != nullptr;
+    return on;
+#endif
+}
+bool static_cache_path() {
+#ifdef __ANDROID__
+    static const bool on = getenv("WOTS2_NO_STATIC_CACHE") == nullptr;
+    return on;
+#else
+    static const bool on = getenv("WOTS2_TEST_SKINNING") != nullptr;
+    return on;
+#endif
+}
+
+void skin_box_add(SkinBatch& batch, int bone, const float* p, float w, bool second) {
+    if (bone < 0)
+        return;
+    bone |= second ? 0x4000 : 0;
+    for (SkinBatch::BoneBox& b : batch.boxes) {
+        if (b.bone != bone)
+            continue;
+        for (int k = 0; k < 3; k++) {
+            b.lo[k] = p[k] < b.lo[k] ? p[k] : b.lo[k];
+            b.hi[k] = p[k] > b.hi[k] ? p[k] : b.hi[k];
+        }
+        b.wmin = w < b.wmin ? w : b.wmin;
+        b.wmax = w > b.wmax ? w : b.wmax;
+        return;
+    }
+    SkinBatch::BoneBox b;
+    b.bone = bone;
+    for (int k = 0; k < 3; k++)
+        b.lo[k] = b.hi[k] = p[k];
+    b.wmin = b.wmax = w;
+    batch.boxes.push_back(b);
+}
+
+// The posed box: first-influence boxes unioned (UA), second-influence
+// boxes unioned (UB); a posed vertex is A alone or A+B, so the superset is
+// union(UA, UA+UB).  Conservative: it only ever draws a batch the exact
+// CPU box would have culled at the screen edge.
+void skin_posed_box(const SkinBatch& batch, const float* pose, int boneCount,
+                    float* lo, float* hi) {
+    float uaLo[3] = {1e30f, 1e30f, 1e30f}, uaHi[3] = {-1e30f, -1e30f, -1e30f};
+    float ubLo[3] = {1e30f, 1e30f, 1e30f}, ubHi[3] = {-1e30f, -1e30f, -1e30f};
+    bool haveA = false, haveB = false;
+    for (const SkinBatch::BoneBox& b : batch.boxes) {
+        const int bone = b.bone & 0x3FFF;
+        const bool second = (b.bone & 0x4000) != 0;
+        if (bone >= boneCount)
+            continue;
+        const float* m = pose + (size_t)bone * 16;
+        float blo[3] = {1e30f, 1e30f, 1e30f}, bhi[3] = {-1e30f, -1e30f, -1e30f};
+        for (int i = 0; i < 8; i++) {
+            const float pp[3] = {i & 1 ? b.hi[0] : b.lo[0], i & 2 ? b.hi[1] : b.lo[1],
+                                 i & 4 ? b.hi[2] : b.lo[2]};
+            for (int k = 0; k < 3; k++) {
+                const float v = pp[0] * m[k] + pp[1] * m[4 + k] + pp[2] * m[8 + k];
+                blo[k] = v < blo[k] ? v : blo[k];
+                bhi[k] = v > bhi[k] ? v : bhi[k];
+            }
+        }
+        float* uLo = second ? ubLo : uaLo;
+        float* uHi = second ? ubHi : uaHi;
+        for (int k = 0; k < 3; k++) {
+            const float t0 = m[12 + k] * b.wmin, t1 = m[12 + k] * b.wmax;
+            blo[k] += t0 < t1 ? t0 : t1;
+            bhi[k] += t0 < t1 ? t1 : t0;
+            uLo[k] = blo[k] < uLo[k] ? blo[k] : uLo[k];
+            uHi[k] = bhi[k] > uHi[k] ? bhi[k] : uHi[k];
+        }
+        if (second) haveB = true; else haveA = true;
+    }
+    if (!haveA && !haveB) {    // no valid influence: never culled
+        lo[0] = 1e30f;
+        hi[0] = -1e30f;
+        lo[1] = lo[2] = 0;
+        hi[1] = hi[2] = 0;
+        return;
+    }
+    for (int k = 0; k < 3; k++) {
+        lo[k] = haveA ? uaLo[k] : ubLo[k];
+        hi[k] = haveA ? uaHi[k] : ubHi[k];
+        if (haveA && haveB) {
+            const float slo = uaLo[k] + ubLo[k], shi = uaHi[k] + ubHi[k];
+            lo[k] = slo < lo[k] ? slo : lo[k];
+            hi[k] = shi > hi[k] ? shi : hi[k];
+        }
+    }
+}
+}  // namespace
+
 void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* light) {
     sprites::Sheet* sheet = hasOwnTextures ? &ownTextures : shared;
     // Two passes: the solid meshes, each a hair nearer than the ones before
@@ -339,6 +468,108 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
         asked = true;
         if (const char* only = getenv("WOTS2_VIEW_STRIPS"))
             sscanf(only, "%d-%d", &onlyFirst, &onlyLast);
+    }
+
+    // GPU skinning: posed + lit models (characters, swords, objects, the
+    // blob-shadow silhouette) blend in the vertex shader instead of on the
+    // CPU.  Local batches are built once per model load.
+    if (perf_path() && pose != nullptr && light != nullptr && bones.size() <= 56 &&
+        onlyFirst == 0 && onlyLast == (1 << 30)) {
+        if (g_skinModels.size() > 256 && !g_skinModels.count(perfId))
+            g_skinModels.clear();       // bound growth over a long session
+        SkinModelCache& cache = g_skinModels[perfId];
+        const int generation = texture_pack::generation();
+        if (cache.sheet != sheet || cache.generation != generation ||
+            cache.sheetData != (sheet ? (const void*)sheet->textures.data() : nullptr) ||
+            cache.sheetTextures != (sheet ? sheet->textures.size() : 0)) {
+            cache.sheet = sheet;
+            cache.sheetData = sheet ? (const void*)sheet->textures.data() : nullptr;
+            cache.sheetTextures = sheet ? sheet->textures.size() : 0;
+            cache.generation = generation;
+            cache.batches.clear();
+            for (int pass = 0; pass < 2; pass++)
+            for (const Strip& strip : strips) {
+                if (strip.overlay != (pass == 1))
+                    continue;
+                const int bias = -(int)strip.order - (pass == 1 ? 10 : 0);
+                u32 tex = 0;
+                if (sheet && strip.textured && strip.texture < sheet->textures.size()) {
+                    sprites::Rect rect{};
+                    rect.texture = (u8)strip.texture;
+                    rect.clutOffset = (u8)strip.clut;
+                    tex = sheet->texture_for(rect);
+                }
+                SkinBatch* batch = nullptr;
+                if (!cache.batches.empty() && cache.batches.back().tex == tex &&
+                    cache.batches.back().bias == bias &&
+                    cache.batches.back().overlay == (pass == 1))
+                    batch = &cache.batches.back();
+                if (batch == nullptr) {
+                    cache.batches.emplace_back();
+                    batch = &cache.batches.back();
+                    batch->tex = tex;
+                    batch->bias = bias;
+                    batch->overlay = pass == 1;
+                }
+                hal::gs::SkinVtx window[2];
+                int index = 0;
+                for (const Vertex& v : strip.verts) {
+                    hal::gs::SkinVtx sv{};
+                    for (int k = 0; k < 3; k++) {
+                        sv.p1[k] = v.p1[k];
+                        sv.p2[k] = v.p2[k];
+                        sv.n[k] = v.n[k];
+                    }
+                    sv.w1 = v.w1;
+                    sv.w2 = v.w2;
+                    sv.u = v.u;
+                    sv.v = v.v;
+                    // Base colour exactly as the CPU path resolves it
+                    // before lighting (missing texture -> neutral grey).
+                    sv.rgba = tex ? v.rgba : (strip.textured ? 0xFF909090u : v.rgba);
+                    sv.b1 = v.b1;
+                    sv.b2 = v.b2;
+                    skin_box_add(*batch, v.b1, v.p1, v.w1, false);
+                    skin_box_add(*batch, v.b2, v.p2, v.w2, true);
+                    if (strip.list) {
+                        batch->verts.push_back(sv);
+                    } else {
+                        if (index >= 2) {
+                            batch->verts.push_back(window[0]);
+                            batch->verts.push_back(window[1]);
+                            batch->verts.push_back(sv);
+                        }
+                        window[0] = window[1];
+                        window[1] = sv;
+                    }
+                    index++;
+                }
+            }
+        }
+        hal::gs::SkinLight skinLight;
+        memcpy(skinLight.dir, light->dir, sizeof skinLight.dir);
+        memcpy(skinLight.colour, light->colour, sizeof skinLight.colour);
+        memcpy(skinLight.ambient, light->ambient, sizeof skinLight.ambient);
+        memcpy(skinLight.tint, light->tint, sizeof skinLight.tint);
+        for (size_t i = 0; i < cache.batches.size(); i++) {
+            const SkinBatch& batch = cache.batches[i];
+            if (batch.verts.empty())
+                continue;
+            static const bool noOverlay = getenv("WOTS2_NO_OVERLAY") != nullptr;
+            if (noOverlay && batch.overlay)
+                continue;
+            float lo[3], hi[3];
+            skin_posed_box(batch, pose, (int)bones.size(), lo, hi);
+            hal::gs::set_depth_bias(batch.bias);
+            hal::gs::set_overlay(batch.overlay);
+            hal::gs::draw_mesh_skinned(batch.tex, batch.verts.data(),
+                                       (int)batch.verts.size(), hal::gs::Prim::Triangles,
+                                       ((unsigned long long)(u32)perfId << 32) | (unsigned long long)(i + 1),
+                                       pose, (int)bones.size(), skinLight, lo, hi);
+        }
+        hal::gs::set_depth_bias(0);
+        hal::gs::set_overlay(false);
+        return;
     }
     // The strips are gathered into runs of triangles with one texture and one
     // depth bias: a draw call apiece costs far more than the triangles do.
@@ -457,7 +688,8 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
             fixedGeneration = texture_pack::generation();
         }
     }
-    for (const Batch& batch : batches) {
+    for (size_t bi = 0; bi < batches.size(); bi++) {
+        const Batch& batch = batches[bi];
         if (batch.verts.empty())
             continue;
         static const bool noOverlay = getenv("WOTS2_NO_OVERLAY") != nullptr;     // (debug)
@@ -465,7 +697,13 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
             continue;
         hal::gs::set_depth_bias(batch.bias);
         hal::gs::set_overlay(batch.overlay);
-        hal::gs::draw_mesh(batch.tex, batch.verts.data(), (int)batch.verts.size(), hal::gs::Prim::Triangles);
+        if (fixed && static_cache_path())
+            // A map batch never changes: persistent VAO/VBO, uploaded once.
+            hal::gs::draw_mesh_cached(batch.tex, batch.verts.data(), (int)batch.verts.size(),
+                                      hal::gs::Prim::Triangles,
+                                      ((unsigned long long)(u32)perfId << 32) | (unsigned long long)(bi + 1));
+        else
+            hal::gs::draw_mesh(batch.tex, batch.verts.data(), (int)batch.verts.size(), hal::gs::Prim::Triangles);
     }
     hal::gs::set_depth_bias(0);
     hal::gs::set_overlay(false);
