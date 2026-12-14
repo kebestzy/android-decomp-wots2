@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 
 namespace model {
@@ -583,6 +585,46 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
         fixedBuilt = false;         // (the texture pack was switched: other textures)
     if (!fixed || !fixedBuilt) {
         batches.clear();
+        // Map-draw merge (0.7, Claude report #6: bugyosyo sustained
+        // 24-28 fps, map draws 228-321/frame vs 154-310 elsewhere).
+        // Audit of this builder: a fixed batch is already the merge of
+        // every strip sharing (texture, depth bias, 16-unit tile,
+        // overlay) — so the draw count is that key's cardinality among
+        // visible tiles, not unmerged submeshes.  Texture and bias
+        // cannot merge further without changing state or the coplanar
+        // ordering the bias encodes; the tile is the one dimension
+        // that is purely a culling granularity.  So on Android the
+        // opaque (pass 0) batches merge over 32-unit supertiles:
+        // same triangles, same strip order inside a batch, same bias,
+        // same texture — only the culling box grows, trading some
+        // extra vertices for far fewer draws.  Overlay (pass 1,
+        // blended/deferred, order-sensitive) keeps 16-unit tiles
+        // untouched.  Kill switch: WOTS2_NO_MAPMERGE (back to 16),
+        // WOTS2_MAP_TILE=<units> overrides.
+        static const float mergeTile = [] {
+            if (getenv("WOTS2_NO_MAPMERGE"))
+                return 16.0f;
+            if (const char* t = getenv("WOTS2_MAP_TILE")) {
+                const float v = (float)atof(t);
+                if (v >= 8.0f && v <= 128.0f)
+                    return v;
+            }
+#ifdef __ANDROID__
+            return 32.0f;
+#else
+            return 16.0f;
+#endif
+        }();
+        // Batch lookup by key (was a linear scan over all batches per
+        // strip — quadratic on a big map, part of the first-frame
+        // loading hitch) plus the audit counters the [mapmerge] log
+        // line reports, so the phone log proves which key dimension
+        // dominated and what the supertile bought.
+        std::map<std::tuple<u32, int, int, bool>, size_t> batchIndex;
+        std::set<std::tuple<u32, int, int, bool>> keys16;
+        std::set<u32> auditTex;
+        std::set<int> auditBias, auditTile16, auditTile;
+        const bool audit = fixed && type == 3;
         for (int pass = 0; pass < 2; pass++)
         for (const Strip& strip : strips) {
             if (strip.overlay != (pass == 1))
@@ -608,15 +650,34 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
             // the same 16-unit square of the map, so that what is out of view
             // can be left out (the graphics layer culls by each run's box).
             Batch* batch = nullptr;
+            const float tileUnits = pass == 1 ? 16.0f : mergeTile;
             const int tile = fixed && !strip.verts.empty()
-                           ? (int)floorf(strip.verts[0].p1[0] / 16.0f) * 4096 + (int)floorf(strip.verts[0].p1[2] / 16.0f)
+                           ? (int)floorf(strip.verts[0].p1[0] / tileUnits) * 4096 +
+                                 (int)floorf(strip.verts[0].p1[2] / tileUnits)
                            : 0;
+            if (audit && !strip.verts.empty()) {
+                const int tile16 = (int)floorf(strip.verts[0].p1[0] / 16.0f) * 4096 +
+                                   (int)floorf(strip.verts[0].p1[2] / 16.0f);
+                keys16.emplace(tex, bias, tile16, pass == 1);
+                auditTex.insert(tex);
+                auditBias.insert(bias);
+                auditTile16.insert(tile16);
+                auditTile.insert(tile);
+            }
             if (fixed) {
-                for (Batch& b : batches)
-                    if (b.tex == tex && b.bias == bias && b.tile == tile && b.overlay == (pass == 1)) {
-                        batch = &b;
-                        break;
-                    }
+                const auto key = std::make_tuple(tex, bias, tile, pass == 1);
+                const auto it = batchIndex.find(key);
+                if (it != batchIndex.end()) {
+                    batch = &batches[it->second];
+                } else {
+                    batchIndex.emplace(key, batches.size());
+                    batches.emplace_back();
+                    batch = &batches.back();
+                    batch->tex = tex;
+                    batch->bias = bias;
+                    batch->tile = tile;
+                    batch->overlay = pass == 1;
+                }
             } else if (!batches.empty() && batches.back().tex == tex && batches.back().bias == bias &&
                        batches.back().overlay == (pass == 1)) {
                 batch = &batches.back();
@@ -686,6 +747,20 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
         if (fixed) {
             fixedBuilt = true;
             fixedGeneration = texture_pack::generation();
+            if (audit) {
+                size_t verts = 0, overlayBatches = 0;
+                for (const Batch& b : batches) {
+                    verts += b.verts.size();
+                    overlayBatches += b.overlay ? 1 : 0;
+                }
+                hal::gs::note_map_merge((int)keys16.size(), (int)batches.size());
+                printf("[mapmerge] batches16=%zu batches=%zu tile=%.0fu tex=%zu bias=%zu "
+                       "tiles16=%zu tiles=%zu verts=%zu overlay=%zu\n",
+                       keys16.size(), batches.size(), (double)mergeTile, auditTex.size(),
+                       auditBias.size(), auditTile16.size(), auditTile.size(), verts,
+                       overlayBatches);
+                fflush(stdout);
+            }
         }
     }
     for (size_t bi = 0; bi < batches.size(); bi++) {

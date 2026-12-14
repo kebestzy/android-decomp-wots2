@@ -248,6 +248,10 @@ int recent_draws();      // draws in the last picture played (DRS gameplay gate)
 // Mipmaps for textures drawn in 3D, generated lazily on first 3D use
 // (0.5, Android): 2D/HUD textures never get them, so they stay sharp.
 void set_mipmap(bool on);
+// Per-map perf summary (0.7): the map loader names the current map;
+// the model builder reports static batch counts before/after merging.
+void set_map_name(const char* path);
+void note_map_merge(int before, int after);
 
 // For a tool drawn over the picture (the level editor, native/editor.cpp):
 // the window and its GL context; a function called when each picture is on

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -815,6 +816,42 @@ struct Stats {
     long mapCatVerts[3] = {};
 };
 static Stats s_stats;
+// Per-map perf summary (0.7, Claude report #6 suggestion 3): every
+// gameplay [stats] window (draws >= 300) is filed under the current
+// map, so the log itself names the worst location instead of needing
+// a manual sweep.  A [perf] line is printed for any slow window
+// (fps < 28) as it happens, a summary line when the map changes, and
+// all maps at shutdown.  Windows spanning a transition file under
+// the map current at tick time — close enough for locating trouble.
+struct PerfAgg {
+    std::vector<double> fps, gpu;
+    double mapDrawsMax = 0;
+    int slow = 0;
+};
+static std::map<std::string, PerfAgg> s_perfByMap;
+static std::string s_mapName;
+static int s_mapMergeBefore = 0, s_mapMergeAfter = 0;
+static double perf_median(std::vector<double> v) {
+    if (v.empty()) return -1.0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+static void perf_summary_line(const std::string& name, const PerfAgg& a) {
+    if (a.fps.empty())
+        return;
+    printf("[perf] summary map=%s windows=%zu fpsMin=%.1f fpsMed=%.1f "
+           "gpuMed=%.1fms gpuMax=%.1fms mapDrawsMax=%.0f slowWindows=%d\n",
+           name.c_str(), a.fps.size(),
+           *std::min_element(a.fps.begin(), a.fps.end()), perf_median(a.fps),
+           perf_median(a.gpu),
+           a.gpu.empty() ? -1.0 : *std::max_element(a.gpu.begin(), a.gpu.end()),
+           a.mapDrawsMax, a.slow);
+    fflush(stdout);
+}
+static void perf_summary_all() {
+    for (const auto& kv : s_perfByMap)
+        perf_summary_line(kv.first, kv.second);
+}
 // Rolling GPU cost for the Android dynamic-resolution safety net, and a
 // resident-texture audit (0.4): how much RGBA8 texture memory is live, so
 // the ASTC question can be answered from the phone log instead of guessed.
@@ -1150,10 +1187,19 @@ static void set_filter(GLuint tex) {
 // Generate a capped mip chain for a texture about to be drawn in 3D
 // (first use only).  Own frame/target textures and small textures are
 // left alone; a texture only ever drawn in 2D never reaches here.
+// Mip generation budget (0.7): on a map's first frames every texture
+// is new, so lazy generation fired for all of them in one play — a
+// GPU hitch stacked on the loading transition.  Cap generations per
+// played picture; the rest stay LINEAR for a frame or two and are
+// retried on their next draw.  Kill switch: WOTS2_NO_MIP_BUDGET.
+static int s_mipBudget = 1 << 30;
 static void maybe_mipmap(u32 tex) {
     if (!s_mipmapOn || tex == 0 || tex == s_white || tex == s_grabTex ||
         tex == s_targetTex || s_mipTex.count(tex))
         return;
+    if (s_mipBudget <= 0)
+        return;
+    s_mipBudget--;
     auto it = s_texSize.find(tex);
     if (it == s_texSize.end())
         return;
@@ -2866,6 +2912,10 @@ static void stats_draw(int kind, int count) {
 
 static void play(const Frame& f, const Frame* before, float t) {
     s_playDraws = 0;
+    {
+        static const int mipBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1 << 30) : 24;
+        s_mipBudget = mipBudget;
+    }
     s_playEyeSet = f.world.set;
     if (f.world.set) {
         const float* v = f.world.view;
@@ -3898,6 +3948,7 @@ void init(int width, int height, const char* title) {
 }
 
 void shutdown() {
+    perf_summary_all();
     SDL_GL_DeleteContext(s_gl_ctx);
     SDL_DestroyWindow(s_window);
     SDL_Quit();
@@ -4203,7 +4254,8 @@ void stats_tick() {
            "staticHit=%.0f staticSaved=%.0fKB skinHit=%.0f skinDraws=%.0f "
            "2d=%.0f->%.0f res=%dx%d tex=%.1fMB/%zu largest=%.0fKB "
            "mapcat op=%.0f/%.0fk cut=%.0f/%.0fk bl=%.0f/%.0fk mip=%d/%zu "
-           "2dbrk t=%.0f p=%.0f z=%.0f o=%.0f inst=%.0f->%.0f\n",
+           "2dbrk t=%.0f p=%.0f z=%.0f o=%.0f inst=%.0f->%.0f "
+           "mapmerge=%d->%d\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -4222,8 +4274,36 @@ void stats_tick() {
            (int)s_mipmapOn, s_mipTex.size(),
            s_stats.break2d[0] / f, s_stats.break2d[1] / f,
            s_stats.break2d[2] / f, s_stats.break2d[3] / f,
-           s_stats.instQuads / f, s_stats.instDraws / f);
+           s_stats.instQuads / f, s_stats.instDraws / f,
+           s_mapMergeBefore, s_mapMergeAfter);
     fflush(stdout);
+    // File the window under the current map + slow-window alert.
+    {
+        const double fps = s_stats.pictures * 1000.0 / elapsed;
+        const double draws = s_stats.draws / f;
+        const double gpu = s_stats.gpuSamples ? s_stats.gpuMs / s_stats.gpuSamples : -1.0;
+        const double mapDraws = s_stats.kindDraws[0] / f;
+        if (draws >= 300.0 && !s_mapName.empty()) {
+            PerfAgg& a = s_perfByMap[s_mapName];
+            if (a.fps.size() < 4096) {
+                a.fps.push_back(fps);
+                if (gpu >= 0)
+                    a.gpu.push_back(gpu);
+            }
+            if (mapDraws > a.mapDrawsMax)
+                a.mapDrawsMax = mapDraws;
+            if (fps < 28.0) {
+                a.slow++;
+                printf("[perf] slow window map=%s fps=%.1f gpu=%.1fms play=%.1fms "
+                       "logic=%.1fms draws=%.0f mapDraws=%.0f mapcat op=%.0f cut=%.0f bl=%.0f\n",
+                       s_mapName.c_str(), fps, gpu, s_stats.playMs / f,
+                       s_stats.logicMs / f, draws, mapDraws,
+                       s_stats.mapCatDraws[0] / f, s_stats.mapCatDraws[1] / f,
+                       s_stats.mapCatDraws[2] / f);
+                fflush(stdout);
+            }
+        }
+    }
     s_stats = Stats{};
     s_stats.windowStart = now;
 }
@@ -4846,6 +4926,26 @@ void set_mipmap(bool on) {
     printf("[GS] mipmap %s (%zu textures with chains)\n", on ? "on" : "off",
            s_mipTex.size());
     fflush(stdout);
+}
+
+// Current map identity for the per-map perf summary (0.7).  Called by
+// the map loader; a change flushes the previous map's summary line.
+void set_map_name(const char* path) {
+    const std::string name = path ? path : "";
+    if (name == s_mapName)
+        return;
+    if (!s_mapName.empty()) {
+        const auto it = s_perfByMap.find(s_mapName);
+        if (it != s_perfByMap.end())
+            perf_summary_line(it->first, it->second);
+    }
+    s_mapName = name;
+}
+// Static-map batch counts before/after the supertile merge (0.7),
+// reported by the model builder; shown in [stats] as mapmerge=a->b.
+void note_map_merge(int before, int after) {
+    s_mapMergeBefore = before;
+    s_mapMergeAfter = after;
 }
 
 SDL_Window* window() { return s_window; }

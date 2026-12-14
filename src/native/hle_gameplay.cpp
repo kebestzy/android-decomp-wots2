@@ -244,6 +244,7 @@ int MapLoader_Open(MapLoader* self, const char* path, int kind) {
         m->ground.clear();
         m->groundCount.clear();
         printf("[world] map %d: %s\n", m->index, path);
+        hal::gs::set_map_name(path);
         break;
     case 3: {                                       // the collision file, read by the decompiled code
         if (self->collisionFile != 0)
