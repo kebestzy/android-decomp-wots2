@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.zuher.wots2">
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+
+    <!-- No android:largeHeap: the native game does not use the Java heap
+         and ISO extraction streams in 256 KB buffers.  A large heap only
+         inflates the ART heap reservation, a suspect in the 0.1 failure to
+         map guest memory at 0x10000000. -->
+    <application
+        android:label="WOTS2 Android Beta 2"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/AppTheme"
+        android:allowBackup="true"
+        android:extractNativeLibs="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- The game runs in its own process: a fresh address space with no
+             launcher / ISO-extraction / HWUI mappings ahead of the guest
+             memory reservation (0.1 died mapping 0x10000000 in the launcher
+             process), and exiting the game kills only this process, so the
+             launcher can Play again without an app restart.  Settings cross
+             the process boundary via settings.txt + committed
+             SharedPreferences, never via Java statics. -->
+        <activity
+            android:name=".GameActivity"
+            android:process=":game"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|uiMode"
+            android:launchMode="singleTask" />
+
+        <activity
+            android:name=".LogsActivity"
+            android:exported="false"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+    </application>
+</manifest>

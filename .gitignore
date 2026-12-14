@@ -45,3 +45,16 @@ mods/original_story/story/generated/
 
 # Photo mode pictures (F7, F12)
 screenshots/
+
+# Android port (fork)
+third_party/
+build/
+*.apk
+*.aab
+android/.gradle/
+android/app/build/
+android/app/.cxx/
+android/build/
+android/local.properties
+*.iso
+*.ISO
