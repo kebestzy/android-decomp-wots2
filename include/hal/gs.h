@@ -244,6 +244,10 @@ float wet_now();
 
 int frame_count();   // frames presented so far
 double recent_gpu_ms();  // EMA of measured GPU ms/frame, -1 if unknown (DRS)
+int recent_draws();      // draws in the last picture played (DRS gameplay gate)
+// Mipmaps for textures drawn in 3D, generated lazily on first 3D use
+// (0.5, Android): 2D/HUD textures never get them, so they stay sharp.
+void set_mipmap(bool on);
 
 // For a tool drawn over the picture (the level editor, native/editor.cpp):
 // the window and its GL context; a function called when each picture is on

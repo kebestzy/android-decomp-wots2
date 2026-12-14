@@ -17,6 +17,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <cstring>
 #include <algorithm>
@@ -327,14 +328,27 @@ void main() {
                      smoothstep(0.51, 0.55, cr) * (1.0 - smoothstep(0.67, 0.71, cr)) * step(0.12, s.r);
         bumped = 1.0 + (bump_light(vUv) - 1.0) * uBump.z * (1.0 - 0.8 * skin);
     }
-    vec3 faceN = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
-    if (dot(faceN, uEye - vWorld) < 0.0) faceN = -faceN;       // (the side that is seen)
     vec4 t = texture(uTex, uv);
     vec4 c = t * vColor;
     if (c.a < uAlphaRef) discard;
     if (uCutout == 1) c.a = vColor.a;
     else if (uCutout == 2 && t.a >= 0.5) discard;
     c = clamp(c, 0.0, 1.0);
+    if (uKind == 0) {
+        // The classic picture (modern lighting off, the Android default):
+        // fog and out.  Everything below is lighting/weather work that
+        // used to run its branch tree — derivative normal included — on
+        // every fragment of every map/model draw.
+        if (uFog.w > 0.5) {
+            if (vDepth > uFog.z) discard;
+            float clear = clamp(uFog.x + uFog.y / max(vDepth, 0.001), 0.0, 1.0);
+            c.rgb = mix(uFogColor, c.rgb, clear);
+            c.a *= clamp((uFog.z - vDepth) / 4.0, 0.0, 1.0) > 0.0 ? 1.0 : 0.0;
+        }
+        oColor = c;
+        oDist = vec4(vDepth, vDepth, vDepth, 1.0);
+        return;
+    }
     if (uKind == 1 && uRain.x > 0.0) {
         // Overcast: the sky goes grey.
         float l = dot(c.rgb, vec3(0.3, 0.59, 0.11));
@@ -359,6 +373,8 @@ void main() {
         }
         c.rgb = clamp(c.rgb, 0.0, 1.0);
     } else if (uKind >= 2) {
+        vec3 faceN = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
+        if (dot(faceN, uEye - vWorld) < 0.0) faceN = -faceN;   // (the side that is seen)
         c.rgb *= bumped;
         float sh = uShadowParams.y > 0.5 ? in_shadow(vWorld, uKind == 3 ? 0.004 : 0.0008) : 0.0;
         if (uShadowParams.y > 0.5) {
@@ -708,6 +724,11 @@ struct Stats {
     long staticHits = 0, skinHits = 0, skinDraws = 0;
     double staticSavedKB = 0;
     long draws2d = 0, glDraws2d = 0;   // recorded 2D cmds vs GL draws issued
+    // Map draws by fragment-cost category (0.5, the Kakinuma gate anomaly):
+    // 0 opaque, 1 cut-out (alpha discard + blended fringe, verts counted
+    // twice for the two passes), 2 blended overlay (deferred group).
+    long mapCatDraws[3] = {};
+    long mapCatVerts[3] = {};
 };
 static Stats s_stats;
 // Rolling GPU cost for the Android dynamic-resolution safety net, and a
@@ -716,6 +737,21 @@ static Stats s_stats;
 static double s_gpuEmaMs = -1.0;
 static std::unordered_map<u32, size_t> s_texBytes;
 static size_t s_texResident = 0, s_texLargest = 0;
+// Mipmaps (0.5): game textures uploaded RGBA8 with no mip chain, so a map
+// texture minified 8-16x at 448-560 lines thrashes the texture cache —
+// the prime suspect for scene-specific GPU blowouts (Kakinuma gate,
+// map9: gpu 50-73 ms at draw counts other maps do in ~23 ms).  Generated
+// lazily on a texture's first 3D draw, so 2D/HUD sheets never get them
+// and stay sharp; max level capped so sub-rect bleeding inside a sheet
+// stays bounded.  Toggleable live for A/B (gear menu).
+#ifdef __ANDROID__
+static bool s_mipmapOn = true;
+#else
+static bool s_mipmapOn = false;
+#endif
+static std::unordered_map<u32, std::pair<int, int>> s_texSize;
+static std::set<u32> s_mipTex;
+static int s_recentDraws = 0, s_playDraws = 0;
 static double stats_now() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
@@ -986,6 +1022,37 @@ static void set_filter(GLuint tex) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     s_texWrap[tex] = GL_CLAMP_TO_EDGE;
+}
+// Generate a capped mip chain for a texture about to be drawn in 3D
+// (first use only).  Own frame/target textures and small textures are
+// left alone; a texture only ever drawn in 2D never reaches here.
+static void maybe_mipmap(u32 tex) {
+    if (!s_mipmapOn || tex == 0 || tex == s_white || tex == s_grabTex ||
+        tex == s_targetTex || s_mipTex.count(tex))
+        return;
+    auto it = s_texSize.find(tex);
+    if (it == s_texSize.end())
+        return;
+    const int w = it->second.first, h = it->second.second;
+    if (w < 16 || h < 16)
+        return;
+    bind_tex(tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 4);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    s_mipTex.insert(tex);
+    // Resident accounting: levels 1..4 add roughly a third.
+    size_t extra = 0;
+    for (int l = 1; l <= 4; l++) {
+        const int lw = w >> l, lh = h >> l;
+        if (lw < 1 || lh < 1)
+            break;
+        extra += (size_t)lw * (size_t)lh * 4;
+    }
+    if (auto b = s_texBytes.find(tex); b != s_texBytes.end()) {
+        b->second += extra;
+        s_texResident += extra;
+    }
 }
 
 // The shape and size of the frame to draw into, from what was asked for and
@@ -2664,6 +2731,7 @@ static void upload_skin_pose(const Frame& f, const Cmd& c, const Frame* before, 
 }
 static void stats_draw(int kind, int count) {
     s_stats.draws++;
+    s_playDraws++;
     s_stats.verts += count;
     // kind: View enum (Other=0, Sky=1, Map=2, Model=3) -> map/model/sky/other
     const int slot = kind == (int)hal::gs::View::Map ? 0
@@ -2673,6 +2741,7 @@ static void stats_draw(int kind, int count) {
 }
 
 static void play(const Frame& f, const Frame* before, float t) {
+    s_playDraws = 0;
     s_playEyeSet = f.world.set;
     if (f.world.set) {
         const float* v = f.world.view;
@@ -2720,6 +2789,7 @@ static void play(const Frame& f, const Frame* before, float t) {
             bias(d.bias);
             overlay(true);
             FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
+            maybe_mipmap(d.c->tex);
             bind_tex(d.c->tex);
             set_cutout(L, 0);
             set_wrap(d.c->tex, GL_REPEAT);
@@ -2738,6 +2808,8 @@ static void play(const Frame& f, const Frame* before, float t) {
                 drop_fresh(buf);
             }
             stats_draw((int)hal::gs::View::Map, d.c->count);
+            s_stats.mapCatDraws[2]++;
+            s_stats.mapCatVerts[2] += d.c->count;
         }
         deferred.clear();
         if (curBlend >= 0)
@@ -2934,6 +3006,12 @@ static void play(const Frame& f, const Frame* before, float t) {
                 break;
             }
             const bool cutout = !s_overlayOn && s_cutout.count(c.tex);
+            if (s_playKind == (int)hal::gs::View::Map && !s_inTarget) {
+                const int cat = cutout ? 1 : 0;
+                s_stats.mapCatDraws[cat]++;
+                s_stats.mapCatVerts[cat] += cutout ? 2L * c.count : c.count;
+            }
+            maybe_mipmap(c.tex);
             GLuint freshBuf = 0;
             FsLocs* Lp = nullptr;
             if (c.meshKind == 2) {
@@ -3045,6 +3123,7 @@ static void play(const Frame& f, const Frame* before, float t) {
         }
     }
     flush();
+    s_recentDraws = s_playDraws;
     state_2d();
 }
 
@@ -3818,7 +3897,8 @@ void stats_tick() {
            "logic=%.1fms play=%.1fms swap=%.1fms gpu=%.1fms core=%d "
            "buf=%.0f/%.0fKB kinds map=%.0f model=%.0f sky=%.0f other=%.0f "
            "staticHit=%.0f staticSaved=%.0fKB skinHit=%.0f skinDraws=%.0f "
-           "2d=%.0f->%.0f res=%dx%d tex=%.1fMB/%zu largest=%.0fKB\n",
+           "2d=%.0f->%.0f res=%dx%d tex=%.1fMB/%zu largest=%.0fKB "
+           "mapcat op=%.0f/%.0fk cut=%.0f/%.0fk bl=%.0f/%.0fk mip=%d/%zu\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -3830,7 +3910,11 @@ void stats_tick() {
            s_stats.skinHits / f, s_stats.skinDraws / f,
            s_stats.draws2d / f, s_stats.glDraws2d / f, s_physW, s_physH,
            (double)s_texResident / 1048576.0, s_texBytes.size(),
-           (double)s_texLargest / 1024.0);
+           (double)s_texLargest / 1024.0,
+           s_stats.mapCatDraws[0] / f, s_stats.mapCatVerts[0] / f / 1024.0,
+           s_stats.mapCatDraws[1] / f, s_stats.mapCatVerts[1] / f / 1024.0,
+           s_stats.mapCatDraws[2] / f, s_stats.mapCatVerts[2] / f / 1024.0,
+           (int)s_mipmapOn, s_mipTex.size());
     fflush(stdout);
     s_stats = Stats{};
     s_stats.windowStart = now;
@@ -4005,6 +4089,10 @@ u32 create_texture(const u8* rgba, int width, int height) {
         s_texBytes[tex] = bytes;
         s_texResident += bytes;
         if (bytes > s_texLargest) s_texLargest = bytes;
+        if (rgba)
+            s_texSize[tex] = {width, height};
+        else
+            s_texSize.erase(tex);
     }
     bool clear = false, opaque = false, between = false;
     for (size_t i = 3; rgba && i < (size_t)width * height * 4 && !between; i += 4) {
@@ -4125,6 +4213,8 @@ void destroy_texture(u32 tex) {
     }
     s_cutout.erase(tex);
     s_texWrap.erase(tex);
+    s_texSize.erase(tex);
+    s_mipTex.erase(tex);
     if (auto it = s_texBytes.find(tex); it != s_texBytes.end()) {
         s_texResident -= it->second;
         s_texBytes.erase(it);
@@ -4430,6 +4520,25 @@ void end_3d() {
 
 int frame_count()   { return s_frame;  }
 double recent_gpu_ms() { return s_gpuEmaMs; }
+int recent_draws() { return s_recentDraws; }
+void set_mipmap(bool on) {
+    if (on == s_mipmapOn)
+        return;
+    s_mipmapOn = on;
+    // Live A/B: textures that already have a chain just change filter;
+    // turning it back on re-mipmaps lazily at each texture's next 3D draw
+    // (the chain is still there, maybe_mipmap only re-enables the filter
+    // via the set membership check below).
+    for (u32 tex : s_mipTex) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                        on ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+    }
+    s_stateTex = 0;
+    printf("[GS] mipmap %s (%zu textures with chains)\n", on ? "on" : "off",
+           s_mipTex.size());
+    fflush(stdout);
+}
 
 SDL_Window* window() { return s_window; }
 void* gl_context() { return s_gl_ctx; }
