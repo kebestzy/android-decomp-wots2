@@ -14,7 +14,7 @@
     X(glFramebufferRenderbuffer) X(glCreateProgram) X(glUniformMatrix4fv) X(glUniform3fv) X(glShaderSource) \
     X(glGetShaderiv) X(glGetShaderInfoLog) X(glCreateShader) X(glCompileShader) X(glCheckFramebufferStatus) \
     X(glGetProgramiv) X(glGetProgramInfoLog) X(glActiveTexture) X(glUniform3f) X(glDrawBuffers) X(glClearBufferfv) X(glCompressedTexImage2D) \
-    X(glTexImage3D) X(glFramebufferTextureLayer)
+    X(glTexImage3D) X(glFramebufferTextureLayer) X(glDrawArraysInstanced) X(glVertexAttribDivisor)
 
 #define X(name) inline decltype(&::name) wots2_##name = nullptr;
 WOTS2_GL_FUNCTIONS(X)
@@ -74,6 +74,8 @@ inline bool wots2_gl_load() {
 #define glCompressedTexImage2D wots2_glCompressedTexImage2D
 #define glTexImage3D wots2_glTexImage3D
 #define glFramebufferTextureLayer wots2_glFramebufferTextureLayer
+#define glDrawArraysInstanced wots2_glDrawArraysInstanced
+#define glVertexAttribDivisor wots2_glVertexAttribDivisor
 #else
 inline bool wots2_gl_load() { return true; }
 #endif

@@ -69,11 +69,22 @@ static GLint  s_uScreen = -1, s_uAlphaRef = -1, s_uDepth = -1, s_uXoff = -1, s_u
 // so a run of 2D draws whose z / clamp differ still goes out as one draw.
 static GLuint s_program2dBatch = 0, s_vao2dBatch = 0;
 static GLint  s_uScreenB = -1, s_uXoffB = -1, s_uAlphaRefB = -1;
+// Instanced 2D (0.6-claude, Claude report #5 suggestion 3): a mass run of
+// same-prim 4-vertex quads (the EyeCatch pond grid: 64x48 cells) goes out
+// as ONE glDrawArraysInstanced instead of 0.6's expanded-geometry batch.
+// Instance attributes carry the quad's four corners exactly (pos, uv,
+// colour per corner, plus depth and the UV-rect clamp), and a 6-vertex
+// base strip/fan sequence picks the corner per vertex, so the triangles,
+// their order and the interpolation are the recorded ones byte for byte.
+static GLuint s_program2dInst = 0, s_vao2dInst = 0;
+static GLuint s_vbo2dInstStrip = 0, s_vbo2dInstFan = 0;
+static GLint  s_uScreenI = -1, s_uXoffI = -1, s_uAlphaRefI = -1;
 static const u32 kNoZ = 0xFFFFFFFFu;
 static float  s_alphaRef = 0.0f;
 
 struct Vertex { float x, y, u, v, r, g, b, a; };
 struct Vertex2dBatch { float x, y, u, v, r, g, b, a, depth, rect[4]; };
+struct Vertex2dInst { float pos[4][2]; float uv[4][2]; float col[4][4]; float depth; float rect[4]; };
 
 static const char* kVertexShader = R"(#version 330 core
 layout(location = 0) in vec2 aPos;
@@ -141,6 +152,35 @@ void main() {
     if (c.a < uAlphaRef) discard;
     oColor = clamp(c, 0.0, 1.0);
     gl_FragDepth = vDepth;
+}
+)";
+
+static const char* kVertexShader2dInst = R"(#version 330 core
+layout(location = 0) in float aCorner;
+layout(location = 1) in vec4 iPosA;
+layout(location = 2) in vec4 iPosB;
+layout(location = 3) in vec4 iUvA;
+layout(location = 4) in vec4 iUvB;
+layout(location = 5) in vec4 iCol0;
+layout(location = 6) in vec4 iCol1;
+layout(location = 7) in vec4 iCol2;
+layout(location = 8) in vec4 iCol3;
+layout(location = 9) in float iDepth;
+layout(location = 10) in vec4 iUvRect;
+uniform vec2 uScreen;
+uniform float uXoff;
+out vec2 vUv;
+out vec4 vColor;
+out float vDepth;
+out vec4 vUvRect;
+void main() {
+    int k = int(aCorner + 0.5);
+    vec2 pos = k == 0 ? iPosA.xy : k == 1 ? iPosA.zw : k == 2 ? iPosB.xy : iPosB.zw;
+    vUv = k == 0 ? iUvA.xy : k == 1 ? iUvA.zw : k == 2 ? iUvB.xy : iUvB.zw;
+    vColor = k == 0 ? iCol0 : k == 1 ? iCol1 : k == 2 ? iCol2 : iCol3;
+    vDepth = iDepth;
+    vUvRect = iUvRect;
+    gl_Position = vec4((pos.x + uXoff) / uScreen.x * 2.0 - 1.0, pos.y / uScreen.y * 2.0 - 1.0, 0.0, 1.0);
 }
 )";
 
@@ -767,6 +807,7 @@ struct Stats {
     double staticSavedKB = 0;
     long draws2d = 0, glDraws2d = 0;   // recorded 2D cmds vs GL draws issued
     long break2d[4] = {};              // why a 2D run ended: tex, prim, z-presence, other op/state
+    long instQuads = 0, instDraws = 0; // 0.6-claude: quads sent instanced vs instanced GL draws
     // Map draws by fragment-cost category (0.5, the Kakinuma gate anomaly):
     // 0 opaque, 1 cut-out (alpha discard + blended fringe, verts counted
     // twice for the two passes), 2 blended overlay (deferred group).
@@ -1034,6 +1075,31 @@ static GLuint fresh_vbo2batch(const Vertex2dBatch* v, int count) {
     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex2dBatch), (void*)(4 * sizeof(float)));
     glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(Vertex2dBatch), (void*)(8 * sizeof(float)));
     glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex2dBatch), (void*)(9 * sizeof(float)));
+    return buf;
+}
+// One fresh instance buffer for a mass quad run (0.6-claude): base corner
+// sequence (strip or fan, persistent) at location 0, per-instance quad
+// attributes at 1..10 with divisor 1.  One upload per run, never repeated
+// glBufferSubData appends.
+static GLuint fresh_vbo2inst(const Vertex2dInst* v, int count, bool fan) {
+    bind_vao(s_vao2dInst);
+    glBindBuffer(GL_ARRAY_BUFFER, fan ? s_vbo2dInstFan : s_vbo2dInstStrip);
+    glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, sizeof(float), (void*)0);
+    glVertexAttribDivisor(0, 0);
+    GLuint buf = 0;
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    const size_t bytes = (size_t)count * sizeof(Vertex2dInst);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, v, GL_STREAM_DRAW);
+    stats_buf(bytes);
+    const GLsizei stride = (GLsizei)sizeof(Vertex2dInst);
+    const int sizes[10] = {4, 4, 4, 4, 4, 4, 4, 4, 1, 4};
+    size_t off = 0;
+    for (int i = 0; i < 10; i++) {
+        glVertexAttribPointer((GLuint)(1 + i), sizes[i], GL_FLOAT, GL_FALSE, stride, (void*)off);
+        glVertexAttribDivisor((GLuint)(1 + i), 1);
+        off += (size_t)sizes[i] * sizeof(float);
+    }
     return buf;
 }
 static void drop_fresh(GLuint buf) { glDeleteBuffers(1, &buf); }
@@ -2996,6 +3062,77 @@ static void play(const Frame& f, const Frame* before, float t) {
                     glUniform4f(s_uUvRect, -1e9f, -1e9f, 1e9f, 1e9f);
                 break;
             }
+            // Instanced path (0.6-claude): a mass run (>= 64) of same-prim
+            // 4-vertex quads — the EyeCatch pond grid is 3072 of them —
+            // goes out as one instanced draw.  Anything else (lines,
+            // mixed prims, non-quad counts) keeps the geometry batch
+            // below.  Kill switch: WOTS2_NO_INST2D (falls back to the
+            // 0.6 geometry batch, same picture).
+            static const bool noInst = getenv("WOTS2_NO_INST2D") != nullptr;
+            const hal::gs::Prim runPrim = (hal::gs::Prim)c.prim;
+            bool instOk = !noInst && s_program2dInst != 0 && batchCmds >= 64 &&
+                          (runPrim == hal::gs::Prim::TriangleStrip ||
+                           runPrim == hal::gs::Prim::TriangleFan);
+            if (instOk) {
+                for (size_t k = ci; k < batchEnd && instOk; k++) {
+                    const Cmd& d = f.cmds[k];
+                    if (d.op == Op::Draw2D &&
+                        ((hal::gs::Prim)d.prim != runPrim || d.count != 4))
+                        instOk = false;
+                }
+            }
+            if (instOk) {
+                static std::vector<Vertex2dInst> insts;
+                insts.clear();
+                insts.reserve((size_t)batchCmds);
+                for (size_t k = ci; k < batchEnd; k++) {
+                    const Cmd& d = f.cmds[k];
+                    if (d.op != Op::Draw2D)
+                        continue;
+                    const Vertex* v = verts2(f, d, before, t);
+                    Vertex2dInst in{};
+                    for (int q = 0; q < 4; q++) {
+                        in.pos[q][0] = v[q].x; in.pos[q][1] = v[q].y;
+                        in.uv[q][0] = v[q].u;  in.uv[q][1] = v[q].v;
+                        in.col[q][0] = v[q].r; in.col[q][1] = v[q].g;
+                        in.col[q][2] = v[q].b; in.col[q][3] = v[q].a;
+                    }
+                    in.depth = (d.flags & kHasZ)
+                        ? (float)((double)(0xFFFFFFu - (d.z & 0xFFFFFFu)) / 16777215.0)
+                        : 0.0f;
+                    in.rect[0] = -1e9f; in.rect[1] = -1e9f;
+                    in.rect[2] = 1e9f;  in.rect[3] = 1e9f;
+                    if (scaled && (d.flags & kUvRect)) {
+                        in.rect[0] = d.f[0] + d.f[4]; in.rect[1] = d.f[1] + d.f[5];
+                        in.rect[2] = d.f[2] - d.f[4]; in.rect[3] = d.f[3] - d.f[5];
+                        for (int q = 0; q < 2; q++)
+                            if (in.rect[q] > in.rect[q + 2])
+                                in.rect[q] = in.rect[q + 2] = (d.f[q] + d.f[q + 2]) / 2.0f;
+                    }
+                    insts.push_back(in);
+                }
+                use_program(s_program2dInst);
+                glUniform2f(s_uScreenI, s_lw, (float)s_height);
+                glUniform1f(s_uXoffI, s_xoff);
+                glUniform1f(s_uAlphaRefI, s_alphaRef);
+                bind_tex(c.tex);
+                GLuint freshBuf = fresh_vbo2inst(insts.data(), (int)insts.size(),
+                                                 runPrim == hal::gs::Prim::TriangleFan);
+                if (c.flags & kHasZ) {
+                    set_depth_test(true);
+                    glDepthFunc(GL_LEQUAL);
+                    set_depth_mask(true);
+                }
+                glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)insts.size());
+                stats_draw((int)hal::gs::View::Other, batchVerts);
+                s_stats.instQuads += (long)insts.size();
+                s_stats.instDraws += 1;
+                drop_fresh(freshBuf);
+                if (c.flags & kHasZ)
+                    set_depth_test(false);
+                ci = batchEnd - 1;
+                break;
+            }
             // Gather the run expanded to triangles (lines stay lines),
             // each vertex carrying its draw's depth and UV-rect clamp.
             static std::vector<Vertex2dBatch> gathered;
@@ -3550,6 +3687,47 @@ void init(int width, int height, const char* title) {
             glEnableVertexAttribArray((GLuint)i);
         glUseProgram(s_program);
     }
+    {
+        // Instanced 2D (0.6-claude): same fragment stage as the batch
+        // program; base corner sequences for strip (0,1,2, 2,1,3 — the
+        // expanded strip triangles, winding parity kept) and fan
+        // (0,1,2, 0,2,3).
+        GLuint vsi = compile(GL_VERTEX_SHADER, kVertexShader2dInst);
+        GLuint fsi = compile(GL_FRAGMENT_SHADER, kFragmentShader2dBatch);
+        s_program2dInst = glCreateProgram();
+        glAttachShader(s_program2dInst, vsi);
+        glAttachShader(s_program2dInst, fsi);
+        glLinkProgram(s_program2dInst);
+        glDeleteShader(vsi);
+        glDeleteShader(fsi);
+        GLint ok = 0;
+        glGetProgramiv(s_program2dInst, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[512];
+            glGetProgramInfoLog(s_program2dInst, sizeof log, nullptr, log);
+            fprintf(stderr, "[GS] 2d instanced program link error: %s\n", log);
+            s_program2dInst = 0;   // play side falls back to geometry batch
+        } else {
+            glUseProgram(s_program2dInst);
+            s_uScreenI = glGetUniformLocation(s_program2dInst, "uScreen");
+            s_uXoffI = glGetUniformLocation(s_program2dInst, "uXoff");
+            s_uAlphaRefI = glGetUniformLocation(s_program2dInst, "uAlphaRef");
+            glUniform1i(glGetUniformLocation(s_program2dInst, "uTex"), 0);
+            glGenVertexArrays(1, &s_vao2dInst);
+            glBindVertexArray(s_vao2dInst);
+            for (int i = 0; i < 11; i++)
+                glEnableVertexAttribArray((GLuint)i);
+            static const float kStripSeq[6] = {0, 1, 2, 2, 1, 3};
+            static const float kFanSeq[6] = {0, 1, 2, 0, 2, 3};
+            glGenBuffers(1, &s_vbo2dInstStrip);
+            glBindBuffer(GL_ARRAY_BUFFER, s_vbo2dInstStrip);
+            glBufferData(GL_ARRAY_BUFFER, sizeof kStripSeq, kStripSeq, GL_STATIC_DRAW);
+            glGenBuffers(1, &s_vbo2dInstFan);
+            glBindBuffer(GL_ARRAY_BUFFER, s_vbo2dInstFan);
+            glBufferData(GL_ARRAY_BUFFER, sizeof kFanSeq, kFanSeq, GL_STATIC_DRAW);
+            glUseProgram(s_program);
+        }
+    }
 
     glGenVertexArrays(1, &s_vao);
     glBindVertexArray(s_vao);
@@ -4025,7 +4203,7 @@ void stats_tick() {
            "staticHit=%.0f staticSaved=%.0fKB skinHit=%.0f skinDraws=%.0f "
            "2d=%.0f->%.0f res=%dx%d tex=%.1fMB/%zu largest=%.0fKB "
            "mapcat op=%.0f/%.0fk cut=%.0f/%.0fk bl=%.0f/%.0fk mip=%d/%zu "
-           "2dbrk t=%.0f p=%.0f z=%.0f o=%.0f\n",
+           "2dbrk t=%.0f p=%.0f z=%.0f o=%.0f inst=%.0f->%.0f\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -4043,7 +4221,8 @@ void stats_tick() {
            s_stats.mapCatDraws[2] / f, s_stats.mapCatVerts[2] / f / 1024.0,
            (int)s_mipmapOn, s_mipTex.size(),
            s_stats.break2d[0] / f, s_stats.break2d[1] / f,
-           s_stats.break2d[2] / f, s_stats.break2d[3] / f);
+           s_stats.break2d[2] / f, s_stats.break2d[3] / f,
+           s_stats.instQuads / f, s_stats.instDraws / f);
     fflush(stdout);
     s_stats = Stats{};
     s_stats.windowStart = now;
