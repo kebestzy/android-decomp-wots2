@@ -65,10 +65,15 @@ static GLuint s_distTex = 0;            // the frame's second colour buffer, dis
 static int    s_distW = 0, s_distH = 0;
 static int    s_allocW = 0, s_allocH = 0, s_grabW = 0, s_grabH = 0;
 static GLint  s_uScreen = -1, s_uAlphaRef = -1, s_uDepth = -1, s_uXoff = -1, s_uUvRect = -1;
+// Batched 2D (0.6): depth and the UV-rect clamp as per-vertex attributes,
+// so a run of 2D draws whose z / clamp differ still goes out as one draw.
+static GLuint s_program2dBatch = 0, s_vao2dBatch = 0;
+static GLint  s_uScreenB = -1, s_uXoffB = -1, s_uAlphaRefB = -1;
 static const u32 kNoZ = 0xFFFFFFFFu;
 static float  s_alphaRef = 0.0f;
 
 struct Vertex { float x, y, u, v, r, g, b, a; };
+struct Vertex2dBatch { float x, y, u, v, r, g, b, a, depth, rect[4]; };
 
 static const char* kVertexShader = R"(#version 330 core
 layout(location = 0) in vec2 aPos;
@@ -99,6 +104,43 @@ void main() {
     if (c.a < uAlphaRef) discard;
     oColor = clamp(c, 0.0, 1.0);
     gl_FragDepth = uDepth;
+}
+)";
+
+static const char* kVertexShader2dBatch = R"(#version 330 core
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in float aDepth;
+layout(location = 4) in vec4 aUvRect;
+uniform vec2 uScreen;
+uniform float uXoff;
+out vec2 vUv;
+out vec4 vColor;
+out float vDepth;
+out vec4 vUvRect;
+void main() {
+    vUv = aUv;
+    vColor = aColor;
+    vDepth = aDepth;
+    vUvRect = aUvRect;
+    gl_Position = vec4((aPos.x + uXoff) / uScreen.x * 2.0 - 1.0, aPos.y / uScreen.y * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+static const char* kFragmentShader2dBatch = R"(#version 330 core
+in vec2 vUv;
+in vec4 vColor;
+in float vDepth;
+in vec4 vUvRect;
+uniform sampler2D uTex;
+uniform float uAlphaRef;
+out vec4 oColor;
+void main() {
+    vec4 c = texture(uTex, clamp(vUv, vUvRect.xy, vUvRect.zw)) * vColor;
+    if (c.a < uAlphaRef) discard;
+    oColor = clamp(c, 0.0, 1.0);
+    gl_FragDepth = vDepth;
 }
 )";
 
@@ -724,6 +766,7 @@ struct Stats {
     long staticHits = 0, skinHits = 0, skinDraws = 0;
     double staticSavedKB = 0;
     long draws2d = 0, glDraws2d = 0;   // recorded 2D cmds vs GL draws issued
+    long break2d[4] = {};              // why a 2D run ended: tex, prim, z-presence, other op/state
     // Map draws by fragment-cost category (0.5, the Kakinuma gate anomaly):
     // 0 opaque, 1 cut-out (alpha discard + blended fringe, verts counted
     // twice for the two passes), 2 blended overlay (deferred group).
@@ -976,6 +1019,21 @@ static GLuint fresh_vbo2(const Vertex* v, int count) {
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)0);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(2 * sizeof(float)));
     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)(4 * sizeof(float)));
+    return buf;
+}
+static GLuint fresh_vbo2batch(const Vertex2dBatch* v, int count) {
+    bind_vao(s_vao2dBatch);
+    GLuint buf = 0;
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    const size_t bytes = (size_t)count * sizeof(Vertex2dBatch);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, v, GL_STREAM_DRAW);
+    stats_buf(bytes);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex2dBatch), (void*)0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex2dBatch), (void*)(2 * sizeof(float)));
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex2dBatch), (void*)(4 * sizeof(float)));
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(Vertex2dBatch), (void*)(8 * sizeof(float)));
+    glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex2dBatch), (void*)(9 * sizeof(float)));
     return buf;
 }
 static void drop_fresh(GLuint buf) { glDeleteBuffers(1, &buf); }
@@ -2772,6 +2830,7 @@ static void play(const Frame& f, const Frame* before, float t) {
     // drawn later over it (user's report: the monk at Gen'an's).
     struct Deferred { const Cmd* c; int bias, blend; float mvp[16]; float xscale; float fog[4], fogColor[3]; };
     int curBlend = -1;
+    int curAlphaRef = (int)lroundf(s_alphaRef * 128.0f);
     std::vector<Deferred> deferred;
     int curBias = 0;
     const auto flush = [&]() {
@@ -2845,6 +2904,7 @@ static void play(const Frame& f, const Frame* before, float t) {
             apply_blend(c.i);
             break;
         case Op::AlphaRef:
+            curAlphaRef = c.i;
             s_alphaRef = (float)c.i / 128.0f;
             use_program(s_program);
             glUniform1f(s_uAlphaRef, s_alphaRef);
@@ -2854,107 +2914,145 @@ static void play(const Frame& f, const Frame* before, float t) {
             memcpy(s_fogColor, c.f + 4, sizeof(s_fogColor));
             break;
         case Op::Draw2D: {
-            // Batching (0.3-claude, from the Claude report): consecutive
-            // recorded 2D draws with IDENTICAL state — same texture, same
-            // primitive (Triangles/Lines only; strips/fans do not
-            // concatenate), same depth (both untested, or same z: depth is
-            // a uniform, not per-vertex), same active UV-rect clamp — go
-            // out as one fresh VBO + one glDrawArrays, in the recorded
-            // order.  Nothing is reordered or sorted: 2D order is
-            // layering/blending order, and any Blend/AlphaRef/other op
-            // between two draws breaks the run by construction.  Text
-            // glyphs and HUD sprites from one sheet are the typical run.
+            // Batching (0.3-claude, reworked 0.6 for the day-transition
+            // EyeCatch): consecutive recorded 2D draws go out as ONE fresh
+            // VBO + one glDrawArrays, in the recorded order — nothing is
+            // reordered or sorted, 2D order is layering/blending order.
+            // The 0.5 log showed the cutscene at 3084 draws -> 3084 GL
+            // draws, play 206-305 ms: those quads arrive as 4-vertex
+            // TriangleStrips (GsDevice_DrawPrim's sprite path, hle.cpp),
+            // each preceded by its own Blend op (set_blend per sprite)
+            // and carrying its own set_z — three separate reasons the old
+            // identical-state run broke on every single quad.  So now:
+            //   - Blend/AlphaRef ops that re-set the CURRENT state are
+            //     stepped over (they change nothing);
+            //   - strips/fans are expanded to triangles while gathering
+            //     (same triangles, same order, same winding parity);
+            //   - depth and the UV-rect clamp ride as per-vertex
+            //     attributes (s_program2dBatch), so differing z/clamp no
+            //     longer breaks a run.  Presence of z must still match:
+            //     depth-test on/off cannot vary inside one GL draw.
+            // Texture must still match.  A lone draw keeps the old path
+            // byte for byte.  One upload per run — never repeated
+            // glBufferSubData appends into a buffer with GPU reads
+            // pending (the Adreno regression of the November arc).
             // Kill switch: WOTS2_NO_BATCH2D.
             static const bool noBatch = getenv("WOTS2_NO_BATCH2D") != nullptr;
-            const auto rect_active = [&](const Cmd& d) {
-                return scaled && (d.flags & kUvRect) != 0;
+            const auto is_lines = [](const Cmd& d) {
+                return (hal::gs::Prim)d.prim == hal::gs::Prim::Lines;
             };
-            const auto batchable = [&](const Cmd& a, const Cmd& b) {
-                if (b.op != Op::Draw2D || b.tex != a.tex || b.prim != a.prim ||
-                    b.count <= 0)
-                    return false;
-                if ((hal::gs::Prim)a.prim != hal::gs::Prim::Triangles &&
-                    (hal::gs::Prim)a.prim != hal::gs::Prim::Lines)
-                    return false;
-                if (((a.flags ^ b.flags) & kHasZ) != 0)
-                    return false;
-                if ((a.flags & kHasZ) && a.z != b.z)
-                    return false;
-                if (rect_active(a) != rect_active(b))
-                    return false;
-                if (rect_active(a) && memcmp(a.f, b.f, 6 * sizeof(float)) != 0)
-                    return false;
-                return true;
+            const auto expanded = [&](const Cmd& d) -> int {
+                if (is_lines(d) || (hal::gs::Prim)d.prim == hal::gs::Prim::Triangles)
+                    return d.count;
+                return d.count >= 3 ? (d.count - 2) * 3 : 0;   // strip/fan
             };
             size_t batchEnd = ci + 1;
-            int batchVerts = c.count;
-            if (!noBatch && c.count > 0)
-                while (batchEnd < f.cmds.size() &&
-                       batchable(c, f.cmds[batchEnd]) &&
-                       batchVerts + f.cmds[batchEnd].count <= 65536) {
-                    batchVerts += f.cmds[batchEnd].count;
-                    batchEnd++;
+            int batchCmds = 1, batchVerts = c.count, batchExpanded = expanded(c);
+            if (!noBatch && c.count > 0) {
+                for (size_t j = ci + 1; j < f.cmds.size(); j++) {
+                    const Cmd& b = f.cmds[j];
+                    if (b.op == Op::Blend && curBlend >= 0 && b.i == curBlend)
+                        continue;                    // re-sets current state
+                    if (b.op == Op::AlphaRef && b.i == curAlphaRef)
+                        continue;
+                    if (b.op != Op::Draw2D) { s_stats.break2d[3]++; break; }
+                    if (b.tex != c.tex) { s_stats.break2d[0]++; break; }
+                    if (is_lines(b) != is_lines(c)) { s_stats.break2d[1]++; break; }
+                    if (((b.flags ^ c.flags) & kHasZ) != 0) { s_stats.break2d[2]++; break; }
+                    if (b.count <= 0 || expanded(b) <= 0) { s_stats.break2d[3]++; break; }
+                    if (batchExpanded + expanded(b) > 262144) { s_stats.break2d[3]++; break; }
+                    batchExpanded += expanded(b);
+                    batchVerts += b.count;
+                    batchCmds++;
+                    batchEnd = j + 1;
                 }
-            const size_t batchCmds = batchEnd - ci;
+            }
             s_stats.draws2d += (long)batchCmds;
             s_stats.glDraws2d += 1;
-            use_program(s_program);
-            bind_tex(c.tex);
-            GLuint freshBuf = 0;
             if (batchCmds == 1) {
-                freshBuf = fresh_vbo2(verts2(f, c, before, t), c.count);
-            } else {
-                // Vertices as recorded are contiguous in the frame pool
-                // when nothing transforms them; otherwise gather each
-                // draw's transformed verts (verts2 reuses one scratch).
-                const auto needs_xform = [&](const Cmd& d) {
-                    return (before != nullptr && d.lerp) ||
-                           (s_xoff > 0.0f && (d.flags & (kSpan | kFrameTex)) != 0);
+                use_program(s_program);
+                bind_tex(c.tex);
+                GLuint freshBuf = fresh_vbo2(verts2(f, c, before, t), c.count);
+                const bool rect = scaled && (c.flags & kUvRect) != 0;
+                if (rect) {
+                    float lo[2] = {c.f[0] + c.f[4], c.f[1] + c.f[5]}, hi[2] = {c.f[2] - c.f[4], c.f[3] - c.f[5]};
+                    for (int k = 0; k < 2; k++)
+                        if (lo[k] > hi[k])
+                            lo[k] = hi[k] = (c.f[k] + c.f[k + 2]) / 2.0f;
+                    glUniform4f(s_uUvRect, lo[0], lo[1], hi[0], hi[1]);
+                }
+                if (c.flags & kHasZ) {
+                    set_depth_test(true);
+                    glDepthFunc(GL_LEQUAL);
+                    set_depth_mask(true);
+                    glUniform1f(s_uDepth, (float)((double)(0xFFFFFFu - (c.z & 0xFFFFFFu)) / 16777215.0));
+                }
+                glDrawArrays(gl_prim(c.prim), 0, c.count);
+                stats_draw((int)hal::gs::View::Other, c.count);
+                drop_fresh(freshBuf);
+                if (c.flags & kHasZ)
+                    set_depth_test(false);
+                if (rect)
+                    glUniform4f(s_uUvRect, -1e9f, -1e9f, 1e9f, 1e9f);
+                break;
+            }
+            // Gather the run expanded to triangles (lines stay lines),
+            // each vertex carrying its draw's depth and UV-rect clamp.
+            static std::vector<Vertex2dBatch> gathered;
+            gathered.clear();
+            gathered.reserve((size_t)batchExpanded);
+            for (size_t k = ci; k < batchEnd; k++) {
+                const Cmd& d = f.cmds[k];
+                if (d.op != Op::Draw2D)
+                    continue;                        // stepped-over state op
+                const Vertex* v = verts2(f, d, before, t);
+                const float depth = (d.flags & kHasZ)
+                    ? (float)((double)(0xFFFFFFu - (d.z & 0xFFFFFFu)) / 16777215.0)
+                    : 0.0f;
+                float rect[4] = {-1e9f, -1e9f, 1e9f, 1e9f};
+                if (scaled && (d.flags & kUvRect)) {
+                    rect[0] = d.f[0] + d.f[4]; rect[1] = d.f[1] + d.f[5];
+                    rect[2] = d.f[2] - d.f[4]; rect[3] = d.f[3] - d.f[5];
+                    for (int q = 0; q < 2; q++)
+                        if (rect[q] > rect[q + 2])
+                            rect[q] = rect[q + 2] = (d.f[q] + d.f[q + 2]) / 2.0f;
+                }
+                const auto push_v = [&](const Vertex& in) {
+                    gathered.push_back({in.x, in.y, in.u, in.v, in.r, in.g, in.b, in.a,
+                                        depth, {rect[0], rect[1], rect[2], rect[3]}});
                 };
-                bool contiguous = true, xform = false;
-                for (size_t k = ci; k < batchEnd; k++) {
-                    xform = xform || needs_xform(f.cmds[k]);
-                    if (k > ci && f.cmds[k].first !=
-                                      f.cmds[k - 1].first + (u32)f.cmds[k - 1].count)
-                        contiguous = false;
-                }
-                if (contiguous && !xform) {
-                    freshBuf = fresh_vbo2(f.v2.data() + c.first, batchVerts);
-                } else {
-                    static std::vector<Vertex> gathered;
-                    gathered.clear();
-                    gathered.reserve((size_t)batchVerts);
-                    for (size_t k = ci; k < batchEnd; k++) {
-                        const Cmd& d = f.cmds[k];
-                        const Vertex* v = verts2(f, d, before, t);
-                        gathered.insert(gathered.end(), v, v + d.count);
+                const hal::gs::Prim prim = (hal::gs::Prim)d.prim;
+                if (prim == hal::gs::Prim::TriangleStrip) {
+                    for (int i = 0; i + 2 < d.count; i++) {
+                        // GL strip winding alternates; keep it exact.
+                        if (i % 2 == 0) { push_v(v[i]); push_v(v[i + 1]); push_v(v[i + 2]); }
+                        else            { push_v(v[i + 1]); push_v(v[i]); push_v(v[i + 2]); }
                     }
-                    freshBuf = fresh_vbo2(gathered.data(), batchVerts);
+                } else if (prim == hal::gs::Prim::TriangleFan) {
+                    for (int i = 1; i + 1 < d.count; i++) {
+                        push_v(v[0]); push_v(v[i]); push_v(v[i + 1]);
+                    }
+                } else {
+                    for (int i = 0; i < d.count; i++)
+                        push_v(v[i]);
                 }
             }
-            // A sprite drawn larger than life must not take in the texels
-            // next to it on its sheet.
-            const bool rect = rect_active(c);
-            if (rect) {
-                float lo[2] = {c.f[0] + c.f[4], c.f[1] + c.f[5]}, hi[2] = {c.f[2] - c.f[4], c.f[3] - c.f[5]};
-                for (int k = 0; k < 2; k++)
-                    if (lo[k] > hi[k])
-                        lo[k] = hi[k] = (c.f[k] + c.f[k + 2]) / 2.0f;
-                glUniform4f(s_uUvRect, lo[0], lo[1], hi[0], hi[1]);
-            }
+            use_program(s_program2dBatch);
+            glUniform2f(s_uScreenB, s_lw, (float)s_height);
+            glUniform1f(s_uXoffB, s_xoff);
+            glUniform1f(s_uAlphaRefB, s_alphaRef);
+            bind_tex(c.tex);
+            GLuint freshBuf = fresh_vbo2batch(gathered.data(), (int)gathered.size());
             if (c.flags & kHasZ) {
                 set_depth_test(true);
                 glDepthFunc(GL_LEQUAL);
                 set_depth_mask(true);
-                glUniform1f(s_uDepth, (float)((double)(0xFFFFFFu - (c.z & 0xFFFFFFu)) / 16777215.0));
             }
-            glDrawArrays(gl_prim(c.prim), 0, batchVerts);
+            glDrawArrays(is_lines(c) ? GL_LINES : GL_TRIANGLES, 0, (GLsizei)gathered.size());
             stats_draw((int)hal::gs::View::Other, batchVerts);
             drop_fresh(freshBuf);
             if (c.flags & kHasZ)
                 set_depth_test(false);
-            if (rect)
-                glUniform4f(s_uUvRect, -1e9f, -1e9f, 1e9f, 1e9f);
             ci = batchEnd - 1;   // the for loop steps past the batch
             break;
         }
@@ -3424,6 +3522,34 @@ void init(int width, int height, const char* title) {
     s_uDepth = glGetUniformLocation(s_program, "uDepth");
     glUniform1i(glGetUniformLocation(s_program, "uTex"), 0);
     glUniform2f(s_uScreen, (float)width, (float)height);
+
+    {
+        GLuint vsb = compile(GL_VERTEX_SHADER, kVertexShader2dBatch);
+        GLuint fsb = compile(GL_FRAGMENT_SHADER, kFragmentShader2dBatch);
+        s_program2dBatch = glCreateProgram();
+        glAttachShader(s_program2dBatch, vsb);
+        glAttachShader(s_program2dBatch, fsb);
+        glLinkProgram(s_program2dBatch);
+        glDeleteShader(vsb);
+        glDeleteShader(fsb);
+        GLint ok = 0;
+        glGetProgramiv(s_program2dBatch, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[512];
+            glGetProgramInfoLog(s_program2dBatch, sizeof log, nullptr, log);
+            fprintf(stderr, "[GS] 2d batch program link error: %s\n", log);
+        }
+        glUseProgram(s_program2dBatch);
+        s_uScreenB = glGetUniformLocation(s_program2dBatch, "uScreen");
+        s_uXoffB = glGetUniformLocation(s_program2dBatch, "uXoff");
+        s_uAlphaRefB = glGetUniformLocation(s_program2dBatch, "uAlphaRef");
+        glUniform1i(glGetUniformLocation(s_program2dBatch, "uTex"), 0);
+        glGenVertexArrays(1, &s_vao2dBatch);
+        glBindVertexArray(s_vao2dBatch);
+        for (int i = 0; i < 5; i++)
+            glEnableVertexAttribArray((GLuint)i);
+        glUseProgram(s_program);
+    }
 
     glGenVertexArrays(1, &s_vao);
     glBindVertexArray(s_vao);
@@ -3898,7 +4024,8 @@ void stats_tick() {
            "buf=%.0f/%.0fKB kinds map=%.0f model=%.0f sky=%.0f other=%.0f "
            "staticHit=%.0f staticSaved=%.0fKB skinHit=%.0f skinDraws=%.0f "
            "2d=%.0f->%.0f res=%dx%d tex=%.1fMB/%zu largest=%.0fKB "
-           "mapcat op=%.0f/%.0fk cut=%.0f/%.0fk bl=%.0f/%.0fk mip=%d/%zu\n",
+           "mapcat op=%.0f/%.0fk cut=%.0f/%.0fk bl=%.0f/%.0fk mip=%d/%zu "
+           "2dbrk t=%.0f p=%.0f z=%.0f o=%.0f\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -3914,7 +4041,9 @@ void stats_tick() {
            s_stats.mapCatDraws[0] / f, s_stats.mapCatVerts[0] / f / 1024.0,
            s_stats.mapCatDraws[1] / f, s_stats.mapCatVerts[1] / f / 1024.0,
            s_stats.mapCatDraws[2] / f, s_stats.mapCatVerts[2] / f / 1024.0,
-           (int)s_mipmapOn, s_mipTex.size());
+           (int)s_mipmapOn, s_mipTex.size(),
+           s_stats.break2d[0] / f, s_stats.break2d[1] / f,
+           s_stats.break2d[2] / f, s_stats.break2d[3] / f);
     fflush(stdout);
     s_stats = Stats{};
     s_stats.windowStart = now;
