@@ -100,10 +100,6 @@ extern "C" {
     // is dying, 4 the death sequence is over.
     int    World_Step(World* self);                             // 0x1DD710
     void   World_GoToMap(World* self, s16 map);                 // 0x1DC770
-    // Native debug helper (Android warp-to-map, 0.9): which of the ten
-    // areas a map belongs to (the kAreaMaps table World_GoToMap itself
-    // consults), or -1 when the map is in no area's list.
-    int    World_AreaOfMap(int map);
     void   World_AddActor(World* self, const ActorDesc* actor, int a, int b);   // 0x1DE320
     void   World_RemoveActor(World* self, int id);              // 0x1DE230
     void   World_Begin(World* self);                            // 0x1DE050

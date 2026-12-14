@@ -24,11 +24,6 @@
 #include <string>
 
 void App_PresentBlackFrames();                                  // 0x1E0660
-#ifdef __ANDROID__
-// Debug warp-to-map (0.9): the gear menu queues a map id in the Android
-// glue; the field update below takes it (once) on the game thread.
-extern "C" int wots2_android_take_warp();
-#endif
 extern "C" {
     void* MemAlloc(u32 size);                                   // 0x100820
     void  MemFree(void* p);                                     // 0x100650
@@ -120,13 +115,6 @@ static void Leave(GameplayScene* self, int nextMode) {
     self->phase = kPlayLeaving;
     self->nextMode = nextMode;
 }
-
-#ifdef __ANDROID__
-// Debug warp-to-map (0.9): map id queued by the gear menu, carried over
-// the field rebuild Leave(kPlayField) performs; -1 = none.  Consumed in
-// GameplayScene_StartField.  See GameplayScene_UpdateField.
-static int s_debugWarpMap = -1;
-#endif
 
 // Inlined PlayerData setters that tally every change.
 static void Player_SetHealth(PlayerData* pd, s16 value) {
@@ -373,36 +361,6 @@ static void GameplayScene_StartField(GameplayScene* self) {
     WorldOf(self)->kind = 1;
     SetPauseAllowed(self, 0);
     RenderMgr_SetFrozen(self->renderMgr, 0);
-#ifdef __ANDROID__
-    // Debug warp, second stage: the field was rebuilt for the target
-    // map's area (spawner, NPCs, area map variant).  When the target is
-    // not that variant (an interior/sub-map like hatake, or the other
-    // time-of-day variant), bring the exact map up with the story
-    // scenes' own World_GoToMap and put the player at its entrance,
-    // mirroring World_EnterMap's outdoors branch.  NPCs stay the area's
-    // outdoor set — this is a render-retest tool, not a story state.
-    if (s_debugWarpMap >= 0) {
-        const int map = s_debugWarpMap;
-        s_debugWarpMap = -1;
-        World* world = WorldOf(self);
-        const int current = P<s32>(world->mapState)[1];
-        printf("[warp] field rebuilt for area %d (map %d), target map %d\n",
-               self->area, current, map);
-        fflush(stdout);
-        if (current != map) {
-            World_GoToMap(world, (s16)map);
-            World_SetIndoors(0);
-            void* charas = P<void>(world->charaMgr);
-            CharaMgr_Respawn(charas, 0, -1);
-            CharaMgr_ResetAll(charas);
-            World_PlacePlayer(world, 0);
-            CharaMgr_Release(charas, 0);
-            world->placePlayer = 0;   // placed above; no save-pos restore
-            printf("[warp] now on map %d (debug warp complete)\n", map);
-            fflush(stdout);
-        }
-    }
-#endif
 }
 
 // ── 0x2B1170 ──────────────────────────────────────────────────────────────
@@ -1292,45 +1250,6 @@ static void GameplayScene_EndOfDay(GameplayScene* self) {
 // ── 0x2AEE00 ──────────────────────────────────────────────────────────────
 static int GameplayScene_UpdateField(GameplayScene* self, int scriptRunning) {
     World* world = WorldOf(self);
-#ifdef __ANDROID__
-    // Debug warp-to-map (0.9), first stage: only from free roaming —
-    // never out of a story/shop script, a death, or the day ending,
-    // where tearing the field down would strand script state.  The
-    // transition itself is the game's own: point PlayerData at the
-    // target map's area and Leave(kPlayField), which destroys the field
-    // and rebuilds it for that area exactly as choosing it on the area
-    // map does (spawner/NPCs/area-map variant included), minus the
-    // DayMgr_Save the area-map detour would do — no day advance, no
-    // save write.  PlayerData.area does change in memory, so a save the
-    // user makes afterwards records the warped-to area; the gear menu
-    // warns and tells him to back up first.  Warping to a map does NOT
-    // replay its story event (hatake's fire is a script, not the map).
-    if (const int warpMap = wots2_android_take_warp(); warpMap >= 0) {
-        const int area = World_AreaOfMap(warpMap);
-        if (area < 0 || area > 9 || self->phase != kPlayRunning
-            || self->inEvent != 0 || scriptRunning != 0
-            || self->dayEnding != 0 || self->playerDead != 0
-            || world->kind != kWorldField) {
-            printf("[warp] refused map %d (area %d, phase %d, inEvent %d, "
-                   "script %d, dayEnding %d, dead %d, kind %d): warp only "
-                   "from free roaming\n",
-                   warpMap, area, self->phase, self->inEvent, scriptRunning,
-                   self->dayEnding, self->playerDead, world->kind);
-            fflush(stdout);
-        } else {
-            printf("[warp] debug warp to map %d (area %d) from area %d\n",
-                   warpMap, area, self->area);
-            fflush(stdout);
-            s_debugWarpMap = warpMap;
-            PlayerBytes(self)[0x103] = (u8)area;
-            self->area = area;
-            self->mapArea = area;
-            World_SetIndoors(0);
-            Leave(self, kPlayField);
-            return 1;
-        }
-    }
-#endif
     if (self->pauseWanted == 0 && self->paused == 0)
         World_PreStep(world);
     if (self->dayEnding != 0) {

@@ -252,16 +252,6 @@ static void LoadMap(World* self, int map) {
     Camera_SetMap(*gCamera, map);
 }
 
-// Native debug helper (Android warp-to-map, 0.9): the area a map belongs
-// to, from the same table World_GoToMap consults below; -1 if none.
-int World_AreaOfMap(int map) {
-    for (int area = 0; area < 11; area++)
-        for (const s16* m = kAreaMaps + area * 0x14; *m != -1; m++)
-            if (*m == map)
-                return area;
-    return -1;
-}
-
 // ── 0x1DC770 ──────────────────────────────────────────────────────────────
 // Used by story scenes: drops what is loaded and brings up a map by index.
 void World_GoToMap(World* self, s16 map) {
