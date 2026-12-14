@@ -809,6 +809,7 @@ struct Stats {
     long draws2d = 0, glDraws2d = 0;   // recorded 2D cmds vs GL draws issued
     long break2d[4] = {};              // why a 2D run ended: tex, prim, z-presence, other op/state
     long instQuads = 0, instDraws = 0; // 0.6-claude: quads sent instanced vs instanced GL draws
+    long fxCmds = 0, fxDraws = 0;     // 0.8: recorded DrawDepth (world-effect) cmds vs GL draws
     // Map draws by fragment-cost category (0.5, the Kakinuma gate anomaly):
     // 0 opaque, 1 cut-out (alpha discard + blended fringe, verts counted
     // twice for the two passes), 2 blended overlay (deferred group).
@@ -948,20 +949,32 @@ static void set_depth_test(bool on) {
 
 // Evict oldest entries (not used in the current/previous frame, so a
 // recorded frame can never reference a deleted VAO) until under the cap.
+// One sorted pass down to 90% of the cap (0.8): the old one-at-a-time
+// full scan was quadratic when a map load inserted hundreds of batches
+// into a full cache — part of the transition hitch, though the load
+// itself (file decode, texture upload, NPC spawn in src/game) dominates.
 static void cache_evict(std::unordered_map<unsigned long long, MeshCacheEntry>& cache,
                         size_t& total, size_t cap, size_t maxEntries) {
-    while ((total > cap || cache.size() > maxEntries) && !cache.empty()) {
-        auto oldest = cache.end();
-        for (auto it = cache.begin(); it != cache.end(); ++it)
-            if (it->second.lastUse < s_frame - 1 &&
-                (oldest == cache.end() || it->second.lastUse < oldest->second.lastUse))
-                oldest = it;
-        if (oldest == cache.end())
+    if (total <= cap && cache.size() <= maxEntries)
+        return;
+    std::vector<std::pair<int, unsigned long long>> cand;
+    cand.reserve(cache.size());
+    for (const auto& kv : cache)
+        if (kv.second.lastUse < s_frame - 1)
+            cand.emplace_back(kv.second.lastUse, kv.first);
+    std::sort(cand.begin(), cand.end());
+    const size_t byteTarget = cap - cap / 10;
+    const size_t entryTarget = maxEntries - maxEntries / 10;
+    for (const auto& c : cand) {
+        if (total <= byteTarget && cache.size() <= entryTarget)
             break;
-        glDeleteVertexArrays(1, &oldest->second.vao);
-        glDeleteBuffers(1, &oldest->second.vbo);
-        total -= oldest->second.bytes;
-        cache.erase(oldest);
+        auto it = cache.find(c.second);
+        if (it == cache.end())
+            continue;
+        glDeleteVertexArrays(1, &it->second.vao);
+        glDeleteBuffers(1, &it->second.vbo);
+        total -= it->second.bytes;
+        cache.erase(it);
     }
 }
 
@@ -3244,20 +3257,125 @@ static void play(const Frame& f, const Frame* before, float t) {
             break;
         }
         case Op::DrawDepth: {
-            const Vertex3* v = verts3(f, c, before, t);
+            // World effects (0.8, the hatake fire): a flame particle is
+            // one 4-vertex TriangleStrip projected by the game itself
+            // (Particle_DrawSquare -> DrawProjected -> draw_prim_depth),
+            // ~460 of them a frame in the Gen'an cutscene, each formerly
+            // its own fresh VBO + draw (play 21-26 ms, kinds other ~490).
+            // Consecutive DrawDepth cmds with the same texture and blend
+            // now go out as ONE fresh VBO + one draw, strips/fans expanded
+            // to triangles in recorded order — nothing reordered, so the
+            // additive/normal layering is exactly as recorded.  Blend ops
+            // that re-set the current mode are stepped over; a real blend
+            // change (Fx_SetBlend only records on change) ends the run.
+            // Effect textures also get the lazy capped mip chain map
+            // textures get (they never reached maybe_mipmap before: this
+            // path is neither Mesh nor 2D), so minified flame sprites stop
+            // thrashing the texture cache.  Kill switches:
+            // WOTS2_NO_FXBATCH, WOTS2_NO_FXMIP.
+            static const bool noFxBatch = getenv("WOTS2_NO_FXBATCH") != nullptr;
+            static const bool noFxMip = getenv("WOTS2_NO_FXMIP") != nullptr;
+            const auto fx_lines = [](const Cmd& d) {
+                return (hal::gs::Prim)d.prim == hal::gs::Prim::Lines;
+            };
+            const auto fx_expanded = [&](const Cmd& d) -> int {
+                if (fx_lines(d) || (hal::gs::Prim)d.prim == hal::gs::Prim::Triangles)
+                    return d.count;
+                return d.count >= 3 ? (d.count - 2) * 3 : 0;   // strip/fan
+            };
+            size_t fxEnd = ci + 1;
+            int fxCmds = 1, fxVerts = c.count, fxExpanded = fx_expanded(c);
+            if (!noFxBatch && c.count > 0 && fxExpanded > 0) {
+                for (size_t j = ci + 1; j < f.cmds.size(); j++) {
+                    const Cmd& b = f.cmds[j];
+                    if (b.op == Op::Blend && curBlend >= 0 && b.i == curBlend)
+                        continue;                    // re-sets current state
+                    if (b.op == Op::AlphaRef && b.i == curAlphaRef)
+                        continue;
+                    if (b.op != Op::DrawDepth || b.tex != c.tex ||
+                        fx_lines(b) != fx_lines(c) || b.count <= 0 ||
+                        fx_expanded(b) <= 0 ||
+                        fxExpanded + fx_expanded(b) > 262144)
+                        break;
+                    fxExpanded += fx_expanded(b);
+                    fxVerts += b.count;
+                    fxCmds++;
+                    fxEnd = j + 1;
+                }
+            }
+            s_stats.fxCmds += (long)fxCmds;
+            s_stats.fxDraws += 1;
+            if (fxCmds == 1) {
+                const Vertex3* v = verts3(f, c, before, t);
+                state_3d(kIdentity, 1.0f);
+                memcpy(s_viewFog, kNoFog, sizeof s_viewFog);
+                s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
+                overlay(true);
+                FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
+                set_cutout(L, 0);
+                if (!noFxMip)
+                    maybe_mipmap(c.tex);
+                bind_tex(c.tex);
+                set_wrap(c.tex, GL_CLAMP_TO_EDGE);
+                GLuint buf = fresh_vbo3(v, c.count);
+                glDrawArrays(gl_prim(c.prim), 0, c.count);
+                stats_draw((int)hal::gs::View::Other, c.count);
+                drop_fresh(buf);
+                state_2d();
+                break;
+            }
+            // Gather the run expanded to triangles (lines stay lines).
+            // verts3() applies each cmd's own screen->clip transform (and
+            // frame-tex/span UV fixups) into s_tmp3, so copy per cmd.
+            static std::vector<Vertex3> fxGathered;
+            fxGathered.clear();
+            fxGathered.reserve((size_t)fxExpanded);
+            for (size_t k = ci; k < fxEnd; k++) {
+                const Cmd& d = f.cmds[k];
+                if (d.op != Op::DrawDepth)
+                    continue;                        // stepped-over state op
+                const Vertex3* v = verts3(f, d, before, t);
+                const hal::gs::Prim prim = (hal::gs::Prim)d.prim;
+                if (prim == hal::gs::Prim::TriangleStrip) {
+                    for (int i = 0; i + 2 < d.count; i++) {
+                        if (i % 2 == 0) {
+                            fxGathered.push_back(v[i]);
+                            fxGathered.push_back(v[i + 1]);
+                            fxGathered.push_back(v[i + 2]);
+                        } else {
+                            fxGathered.push_back(v[i + 1]);
+                            fxGathered.push_back(v[i]);
+                            fxGathered.push_back(v[i + 2]);
+                        }
+                    }
+                } else if (prim == hal::gs::Prim::TriangleFan) {
+                    for (int i = 1; i + 1 < d.count; i++) {
+                        fxGathered.push_back(v[0]);
+                        fxGathered.push_back(v[i]);
+                        fxGathered.push_back(v[i + 1]);
+                    }
+                } else {
+                    for (int i = 0; i < d.count; i++)
+                        fxGathered.push_back(v[i]);
+                }
+            }
             state_3d(kIdentity, 1.0f);
             memcpy(s_viewFog, kNoFog, sizeof s_viewFog);
             s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
             overlay(true);
             FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
             set_cutout(L, 0);
+            if (!noFxMip)
+                maybe_mipmap(c.tex);
             bind_tex(c.tex);
             set_wrap(c.tex, GL_CLAMP_TO_EDGE);
-            GLuint buf = fresh_vbo3(v, c.count);
-            glDrawArrays(gl_prim(c.prim), 0, c.count);
-            stats_draw((int)hal::gs::View::Other, c.count);
+            GLuint buf = fresh_vbo3(fxGathered.data(), (int)fxGathered.size());
+            glDrawArrays(fx_lines(c) ? GL_LINES : GL_TRIANGLES, 0,
+                         (GLsizei)fxGathered.size());
+            stats_draw((int)hal::gs::View::Other, fxVerts);
             drop_fresh(buf);
             state_2d();
+            ci = fxEnd - 1;   // the for loop steps past the batch
             break;
         }
         case Op::Begin3D: {
@@ -4255,7 +4373,7 @@ void stats_tick() {
            "2d=%.0f->%.0f res=%dx%d tex=%.1fMB/%zu largest=%.0fKB "
            "mapcat op=%.0f/%.0fk cut=%.0f/%.0fk bl=%.0f/%.0fk mip=%d/%zu "
            "2dbrk t=%.0f p=%.0f z=%.0f o=%.0f inst=%.0f->%.0f "
-           "mapmerge=%d->%d\n",
+           "mapmerge=%d->%d fx=%.0f->%.0f\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -4275,7 +4393,8 @@ void stats_tick() {
            s_stats.break2d[0] / f, s_stats.break2d[1] / f,
            s_stats.break2d[2] / f, s_stats.break2d[3] / f,
            s_stats.instQuads / f, s_stats.instDraws / f,
-           s_mapMergeBefore, s_mapMergeAfter);
+           s_mapMergeBefore, s_mapMergeAfter,
+           s_stats.fxCmds / f, s_stats.fxDraws / f);
     fflush(stdout);
     // File the window under the current map + slow-window alert.
     {
