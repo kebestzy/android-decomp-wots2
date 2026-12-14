@@ -710,6 +710,12 @@ struct Stats {
     long draws2d = 0, glDraws2d = 0;   // recorded 2D cmds vs GL draws issued
 };
 static Stats s_stats;
+// Rolling GPU cost for the Android dynamic-resolution safety net, and a
+// resident-texture audit (0.4): how much RGBA8 texture memory is live, so
+// the ASTC question can be answered from the phone log instead of guessed.
+static double s_gpuEmaMs = -1.0;
+static std::unordered_map<u32, size_t> s_texBytes;
+static size_t s_texResident = 0, s_texLargest = 0;
 static double stats_now() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
@@ -3787,6 +3793,7 @@ void gpu_timer_collect() {
         if (ms >= 0.0 && ms <= 1000.0) {
             s_stats.gpuMs += ms;
             s_stats.gpuSamples++;
+            s_gpuEmaMs = s_gpuEmaMs < 0 ? ms : s_gpuEmaMs * 0.92 + ms * 0.08;
         }
     }
 }
@@ -3811,7 +3818,7 @@ void stats_tick() {
            "logic=%.1fms play=%.1fms swap=%.1fms gpu=%.1fms core=%d "
            "buf=%.0f/%.0fKB kinds map=%.0f model=%.0f sky=%.0f other=%.0f "
            "staticHit=%.0f staticSaved=%.0fKB skinHit=%.0f skinDraws=%.0f "
-           "2d=%.0f->%.0f res=%dx%d\n",
+           "2d=%.0f->%.0f res=%dx%d tex=%.1fMB/%zu largest=%.0fKB\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -3821,7 +3828,9 @@ void stats_tick() {
            s_stats.kindDraws[2] / f, s_stats.kindDraws[3] / f,
            s_stats.staticHits / f, s_stats.staticSavedKB / f,
            s_stats.skinHits / f, s_stats.skinDraws / f,
-           s_stats.draws2d / f, s_stats.glDraws2d / f, s_physW, s_physH);
+           s_stats.draws2d / f, s_stats.glDraws2d / f, s_physW, s_physH,
+           (double)s_texResident / 1048576.0, s_texBytes.size(),
+           (double)s_texLargest / 1024.0);
     fflush(stdout);
     s_stats = Stats{};
     s_stats.windowStart = now;
@@ -3991,6 +4000,12 @@ u32 create_texture(const u8* rgba, int width, int height) {
     set_filter(tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     s_live.insert(tex);
+    if (width > 0 && height > 0) {
+        const size_t bytes = (size_t)width * (size_t)height * 4;
+        s_texBytes[tex] = bytes;
+        s_texResident += bytes;
+        if (bytes > s_texLargest) s_texLargest = bytes;
+    }
     bool clear = false, opaque = false, between = false;
     for (size_t i = 3; rgba && i < (size_t)width * height * 4 && !between; i += 4) {
         clear |= rgba[i] == 0;
@@ -4110,6 +4125,10 @@ void destroy_texture(u32 tex) {
     }
     s_cutout.erase(tex);
     s_texWrap.erase(tex);
+    if (auto it = s_texBytes.find(tex); it != s_texBytes.end()) {
+        s_texResident -= it->second;
+        s_texBytes.erase(it);
+    }
     s_dead.push_back(tex);
 }
 
@@ -4410,6 +4429,7 @@ void end_3d() {
 }
 
 int frame_count()   { return s_frame;  }
+double recent_gpu_ms() { return s_gpuEmaMs; }
 
 SDL_Window* window() { return s_window; }
 void* gl_context() { return s_gl_ctx; }

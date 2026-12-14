@@ -243,6 +243,7 @@ const char* mood_now();
 float wet_now();
 
 int frame_count();   // frames presented so far
+double recent_gpu_ms();  // EMA of measured GPU ms/frame, -1 if unknown (DRS)
 
 // For a tool drawn over the picture (the level editor, native/editor.cpp):
 // the window and its GL context; a function called when each picture is on
