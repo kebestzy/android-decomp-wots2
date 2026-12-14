@@ -245,9 +245,28 @@ float wet_now();
 int frame_count();   // frames presented so far
 double recent_gpu_ms();  // EMA of measured GPU ms/frame, -1 if unknown (DRS)
 int recent_draws();      // draws in the last picture played (DRS gameplay gate)
+// Beta 1 (fase 1-2 rancangan): per-frame perf snapshot of the last
+// completed frame + a hook at the very start of end_frame(), before
+// size_frame(), so the Android DRS decides/applies at a frame boundary
+// instead of mid-recording in the pad poll.
+struct FramePerf {
+    double gpuMs = -1;       // last measured GPU ms (timer query)
+    double gpuEmaFastMs = -1;// alpha 0.25 EMA (~4 frames)
+    double frameMs = 0;      // interval between end_frame starts
+    double logicMs = 0;
+    int draws = 0, cmds = 0, verts = 0, fxCmds = 0;
+    double mapChangedMs = 0; // steady-clock ms of last set_map_name change
+    double nowMs = 0;
+};
+FramePerf frame_perf();
+void set_frame_begin_hook(void (*hook)());
 // Mipmaps for textures drawn in 3D, generated lazily on first 3D use
 // (0.5, Android): 2D/HUD textures never get them, so they stay sharp.
 void set_mipmap(bool on);
+// Anisotropic filtering level for mipmapped 3D textures (Beta 1).
+// Default 1 (off): the cost on Adreno 610 is unmeasured, so this is an
+// A/B lever, not a default.  WOTS2_ANISO=<level> sets the initial value.
+void set_anisotropy(float level);
 // Per-map perf summary (0.7): the map loader names the current map;
 // the model builder reports static batch counts before/after merging.
 void set_map_name(const char* path);

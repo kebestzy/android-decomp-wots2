@@ -138,6 +138,8 @@ void bleed_cutout(std::vector<u8>& rgba, int w, int h) {
 namespace sprites {
 
 bool Sheet::load(const std::vector<u8>& blob) {
+    release();              // GL textures of a previous load, if any
+    generation++;
     rects.clear();
     textures.clear();
     if (blob.size() < 0x40)
@@ -369,6 +371,7 @@ u32 Sheet::texture_for(const Rect& rect) {
 }
 
 void Sheet::release() {
+    generation++;
     for (Texture& t : textures) {
         for (auto& [clut, tex] : t.glTextures)
             if (tex && !texture_pack::owns(tex)) hal::gs::destroy_texture(tex);

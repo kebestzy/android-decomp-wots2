@@ -29,6 +29,10 @@ struct Texture {
 struct Sheet {
     std::vector<Rect> rects;
     std::vector<Texture> textures;
+    // Bumped by load() and release() (Beta 1): anything caching GL texture
+    // ids from this sheet (Model::fixedBatches) compares it and rebuilds
+    // when it changes, instead of drawing with given-back texture ids.
+    int generation = 0;
 
     bool load(const std::vector<u8>& blob);
     // GL texture for a sprite (created on first use); 0 if it cannot be built.

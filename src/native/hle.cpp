@@ -617,10 +617,16 @@ void GsDevice_SetBlend(void*, u64 alphaReg) {
     case 0x44: hal::gs::set_blend(hal::gs::Blend::Normal);      break;
     case 0x48: hal::gs::set_blend(hal::gs::Blend::Additive);    break;
     case 0x42: hal::gs::set_blend(hal::gs::Blend::Subtractive); break;
-    default:
-        printf("[stub] unhandled GS blend %#llx\n", (unsigned long long)alphaReg);
+    default: {
+        // Once per distinct value (Beta 1): this can be called every
+        // frame, and the printf spam cost log I/O on the game thread.
+        static std::set<unsigned long long> told;
+        if (told.insert((unsigned long long)alphaReg).second)
+            printf("[stub] unhandled GS blend %#llx (further repeats silent)\n",
+                   (unsigned long long)alphaReg);
         hal::gs::set_blend(hal::gs::Blend::Normal);
         break;
+    }
     }
 }
 
@@ -690,7 +696,28 @@ int GsDevice_UploadTextures(void*, void* pim) {
         delete sheet;
         return -1;
     }
-    register_textures(sheet, static_cast<u8*>(pim), nullptr);
+    // Leak fixed (Beta 1, §2.3): the sheet used to be registered with no
+    // owner and never freed — every re-upload leaked the Sheet, its GL
+    // textures, and its g_gsTextures slots.  Uploads are now tracked by
+    // the guest address of the .Pim; re-uploading over the same address
+    // (the font, a reloaded set) releases the previous sheet first.
+    // destroy_texture defers the GL delete to end_frame, so draws already
+    // recorded this frame with the old ids still play.  A sheet uploaded
+    // once stays alive here, referenced by g_gsTextures, as before.
+    struct Upload { sprites::Sheet* sheet; std::vector<u32> tbps; };
+    static std::map<u32, Upload> uploads;
+    if (auto it = uploads.find(baseAddr); it != uploads.end()) {
+        for (u32 tbp : it->second.tbps) {
+            g_gsTextures.erase(tbp);
+            g_freeTbps.push_back(tbp);
+        }
+        it->second.sheet->release();
+        delete it->second.sheet;
+        uploads.erase(it);
+    }
+    Upload up{sheet, {}};
+    register_textures(sheet, static_cast<u8*>(pim), &up.tbps);
+    uploads.emplace(baseAddr, std::move(up));
     return 0;
 }
 
@@ -1349,7 +1376,9 @@ int RenderMgr_TriggerEffect(void* mgr, u32 type, u32 arg1, u32 arg2) {
         return 0;
     }
     if (type != 11) {
-        printf("[stub] render effect %u ignored\n", type);
+        static std::set<u32> told;
+        if (told.insert(type).second)
+            printf("[stub] render effect %u ignored (further repeats silent)\n", type);
         return 0;
     }
     // 0x17FE40

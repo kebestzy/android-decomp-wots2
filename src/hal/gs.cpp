@@ -60,6 +60,15 @@ static float s_lw = 640.0f, s_xoff = 0.0f;  // its width in the game's pixels; t
 
 static GLuint s_program = 0, s_vao = 0, s_vbo = 0, s_white = 0;
 static GLuint s_lastFbo = 0, s_lastTex = 0;   // the frame shown last (the PS2's other buffer): read_frame
+// Beta 1 (lever bugyosyo §2.4): the copy into s_lastFbo is lazy.  Its only
+// reader is read_frame() (the Mono effect in hle.cpp; grab_frame copies the
+// frame being played, not this), and read_frame is only ever called while
+// recording, when s_fbo still holds the last played frame untouched.  So
+// end_frame just marks it dirty and the blit happens on the first
+// read_frame that actually asks — most frames never pay the full-screen
+// copy.  Image-identical: same source, same size (size_frame only runs
+// inside end_frame, before play), same NEAREST blit.
+static bool   s_lastDirty = false;
 static GLuint s_fbo = 0, s_fboTex = 0;   // the frame the game's draws are played into
 static GLuint s_grabTex = 0;
 static GLuint s_distTex = 0;            // the frame's second colour buffer, distances (R32F): the modern lighting's
@@ -815,6 +824,12 @@ struct Stats {
     // twice for the two passes), 2 blended overlay (deferred group).
     long mapCatDraws[3] = {};
     long mapCatVerts[3] = {};
+    // Beta 1 fase 1 instrumentasi: distribusi, bukan cuma rata-rata.
+    std::vector<double> frameMsHist, gpuMsHist;
+    long missedDeadline = 0;   // frame interval > 40 ms (30 fps) / > 20 (60)
+    long texSwitch = 0, progSwitch = 0;
+    double gpuPlayMs = 0, gpuBlitMs = 0; int gpuPhaseSamples = 0;
+    long reallocs = 0; double reallocMs = 0, reallocMaxMs = 0;
 };
 static Stats s_stats;
 // Per-map perf summary (0.7, Claude report #6 suggestion 3): every
@@ -857,6 +872,10 @@ static void perf_summary_all() {
 // resident-texture audit (0.4): how much RGBA8 texture memory is live, so
 // the ASTC question can be answered from the phone log instead of guessed.
 static double s_gpuEmaMs = -1.0;
+static double s_gpuEmaFastMs = -1.0, s_lastGpuMs = -1.0;
+static hal::gs::FramePerf s_framePerf;
+static void (*s_frameBeginHook)() = nullptr;
+static double s_mapChangedMs = 0;
 static std::unordered_map<u32, size_t> s_texBytes;
 static size_t s_texResident = 0, s_texLargest = 0;
 // Mipmaps (0.5): game textures uploaded RGBA8 with no mip chain, so a map
@@ -873,7 +892,7 @@ static bool s_mipmapOn = false;
 #endif
 static std::unordered_map<u32, std::pair<int, int>> s_texSize;
 static std::set<u32> s_mipTex;
-static int s_recentDraws = 0, s_playDraws = 0;
+static int s_recentDraws = 0, s_playDraws = 0, s_playVerts = 0, s_playFx = 0;
 static double stats_now() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
@@ -907,6 +926,7 @@ static void state_reset() {
 }
 static void use_program(GLuint prog) {
     if (s_stateProg != prog) {
+        s_stats.progSwitch++;
         glUseProgram(prog);
         s_stateProg = prog;
     }
@@ -919,6 +939,7 @@ static void bind_vao(GLuint vao) {
 }
 static void bind_tex(u32 tex) {
     if (s_stateTex != tex) {
+        s_stats.texSwitch++;
         glBindTexture(GL_TEXTURE_2D, tex);
         s_stateTex = tex;
     }
@@ -978,11 +999,27 @@ static void cache_evict(std::unordered_map<unsigned long long, MeshCacheEntry>& 
     }
 }
 
-// Upload (or reuse) a static batch.  Called at record time and again at
-// play time if the entry was evicted in between.
+// Upload (or reuse) a static batch.  At record time (upload=true) the
+// caller's verts are alive and a mismatch re-uploads.  At play time
+// (upload=false) Cmd.src is NEVER dereferenced (Beta 1, §2.2.5): the batch
+// it pointed into may have been rebuilt or cleared after the cmd was
+// recorded (fixedBatches rebuild, g_skinModels.clear() past 256 models,
+// the previous frame's cmds played in between), so play only reuses the
+// cache entry the record-time call made.  That entry cannot have been
+// evicted in between: cache_evict only takes lastUse < s_frame - 1 and
+// record/play of a cmd span at most the current and previous frame.
+// A missing entry at play returns nullptr and the draw is skipped rather
+// than reading freed memory.  Callers clamp the draw count to e->count.
 static MeshCacheEntry* ensure_static(unsigned long long key, u32 tex,
-                                     const hal::gs::Vtx3* verts, int count) {
+                                     const hal::gs::Vtx3* verts, int count,
+                                     bool upload = true) {
     auto it = s_staticCache.find(key);
+    if (!upload) {
+        if (it == s_staticCache.end())
+            return nullptr;
+        it->second.lastUse = s_frame;
+        return &it->second;
+    }
     if (it != s_staticCache.end() && it->second.src == verts && it->second.count == count &&
         it->second.tex == tex) {
         it->second.lastUse = s_frame;
@@ -1034,8 +1071,15 @@ static MeshCacheEntry* ensure_static(unsigned long long key, u32 tex,
 }
 
 static MeshCacheEntry* ensure_skin(unsigned long long key, u32 tex,
-                                   const hal::gs::SkinVtx* verts, int count) {
+                                   const hal::gs::SkinVtx* verts, int count,
+                                   bool upload = true) {
     auto it = s_skinCache.find(key);
+    if (!upload) {          // play time: never dereference Cmd.src (above)
+        if (it == s_skinCache.end())
+            return nullptr;
+        it->second.lastUse = s_frame;
+        return &it->second;
+    }
     if (it != s_skinCache.end() && it->second.src == verts && it->second.count == count &&
         it->second.tex == tex) {
         it->second.lastUse = s_frame;
@@ -1206,23 +1250,67 @@ static void set_filter(GLuint tex) {
 // played picture; the rest stay LINEAR for a frame or two and are
 // retried on their next draw.  Kill switch: WOTS2_NO_MIP_BUDGET.
 static int s_mipBudget = 1 << 30;
+// Anisotropic filtering for mipmapped 3D textures (Beta 1, §2.4 lever):
+// grazing map surfaces (the bugyosyo gate road/walls) are exactly where
+// aniso helps texture-cache behaviour, but its cost on Adreno 610 is
+// unmeasured — so it is OFF by default.  WOTS2_ANISO=<level> (desktop A/B)
+// or hal::gs::set_anisotropy() (the Android glue, once wired to a setting)
+// turns it on; the level is clamped to the GPU's maximum.  Compressed
+// texture-pack textures keep their own chain and are not touched here.
+static float s_anisoLevel = [] {
+    const char* e = getenv("WOTS2_ANISO");
+    return e ? (float)atof(e) : 1.0f;
+}();
+static std::set<u32> s_anisoTex;    // textures the level was applied to
+static void apply_aniso(u32 tex) {
+    if (s_anisoLevel <= 1.0f || s_anisoTex.count(tex))
+        return;
+    static float maxAniso = -1.0f;
+    if (maxAniso < 0.0f) {
+        maxAniso = 1.0f;
+        // GL_EXT_texture_filter_anisotropic (core-ish on Adreno/Mesa):
+        // 0x84FF = MAX_TEXTURE_MAX_ANISOTROPY_EXT.  Querying an unknown
+        // enum is a GL error, not a crash, and leaves maxAniso at 1.
+        GLfloat v = 1.0f;
+        glGetFloatv(0x84FF, &v);
+        if (v > 1.0f)
+            maxAniso = v;
+        printf("[GS] anisotropy: requested %.1fx, GPU max %.1fx\n",
+               (double)s_anisoLevel, (double)maxAniso);
+        fflush(stdout);
+    }
+    const float level = s_anisoLevel > maxAniso ? maxAniso : s_anisoLevel;
+    if (level <= 1.0f)
+        return;
+    bind_tex(tex);
+    glTexParameterf(GL_TEXTURE_2D, 0x84FE, level);  // TEXTURE_MAX_ANISOTROPY_EXT
+    s_anisoTex.insert(tex);
+}
 static void maybe_mipmap(u32 tex) {
     if (!s_mipmapOn || tex == 0 || tex == s_white || tex == s_grabTex ||
-        tex == s_targetTex || s_mipTex.count(tex))
+        tex == s_targetTex)
         return;
-    if (s_mipBudget <= 0)
+    if (s_mipTex.count(tex)) {
+        apply_aniso(tex);   // (level may have been turned on after the chain)
         return;
-    s_mipBudget--;
+    }
+    // Budget leak fixed (Beta 1): eligibility is checked BEFORE spending
+    // budget — a small/unknown texture used to burn one of the 24 slots
+    // and make a big map texture wait a picture for its chain.
     auto it = s_texSize.find(tex);
     if (it == s_texSize.end())
         return;
     const int w = it->second.first, h = it->second.second;
     if (w < 16 || h < 16)
         return;
+    if (s_mipBudget <= 0)
+        return;
+    s_mipBudget--;
     bind_tex(tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 4);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glGenerateMipmap(GL_TEXTURE_2D);
+    apply_aniso(tex);
     s_mipTex.insert(tex);
     // Resident accounting: levels 1..4 add roughly a third.
     size_t extra = 0;
@@ -1265,6 +1353,7 @@ static void size_frame() {
                                    : (int)lroundf((float)h * aspect);
     if (w == s_allocW && h == s_allocH)
         return;
+    const double reallocT0 = stats_now();
     s_physW = s_allocW = w;
     s_physH = s_allocH = h;
     glBindTexture(GL_TEXTURE_2D, s_fboTex);
@@ -1281,8 +1370,12 @@ static void size_frame() {
         glBindTexture(GL_TEXTURE_2D, s_lastTex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     }
+    const double reallocMs = stats_now() - reallocT0;
+    s_stats.reallocs++;
+    s_stats.reallocMs += reallocMs;
+    if (reallocMs > s_stats.reallocMaxMs) s_stats.reallocMaxMs = reallocMs;
     if (s_frame > 0)
-        printf("[GS] frame %d x %d (%.0f x %d of the game's pixels)\n", w, h, s_lw, s_height);
+        printf("[fbo] realloc %d x %d in %.2f ms (frame %d)\n", w, h, reallocMs, s_frame);
 }
 
 // ── Modern lighting (hal::gs::Lighting) ──────────────────────────────────
@@ -1683,10 +1776,12 @@ static void shadow_pass(const Frame& f, const Frame* before, float t, const floa
             if (!off && lo[0] <= hi[0] && box_outside(lo, hi, m, 1.0f))
                 continue;           // (outside the shadow's box)
             glBindTexture(GL_TEXTURE_2D, c.tex);
+            int drawCount = c.count;
             if (c.meshKind == 1) {
                 MeshCacheEntry* e = ensure_static(c.cacheKey, c.tex,
-                                                  (const hal::gs::Vtx3*)c.src, c.count);
+                                                  (const hal::gs::Vtx3*)c.src, c.count, false);
                 if (!e) continue;
+                if (e->count < drawCount) drawCount = e->count;
                 glBindVertexArray(e->vao);
             } else {
                 const Vertex3* v = verts3(f, c, before, t);
@@ -1695,7 +1790,7 @@ static void shadow_pass(const Frame& f, const Frame* before, float t, const floa
                 glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
                 stats_buf((size_t)c.count * sizeof(Vertex3));
             }
-            glDrawArrays(gl_prim(c.prim), 0, c.count);
+            glDrawArrays(gl_prim(c.prim), 0, drawCount);
         }
     }
     glDisable(GL_POLYGON_OFFSET_FILL);
@@ -1943,10 +2038,12 @@ static void rain_mask_pass(const Frame& f, const Frame* before, float t, const f
             if (lo[0] <= hi[0] && box_outside(lo, hi, m, 1.0f))
                 continue;
             glBindTexture(GL_TEXTURE_2D, c.tex);
+            int drawCount = c.count;
             if (c.meshKind == 1) {
                 MeshCacheEntry* e = ensure_static(c.cacheKey, c.tex,
-                                                  (const hal::gs::Vtx3*)c.src, c.count);
+                                                  (const hal::gs::Vtx3*)c.src, c.count, false);
                 if (!e) continue;
+                if (e->count < drawCount) drawCount = e->count;
                 glBindVertexArray(e->vao);
             } else {
                 const Vertex3* v = verts3(f, c, before, t);
@@ -1955,7 +2052,7 @@ static void rain_mask_pass(const Frame& f, const Frame* before, float t, const f
                 glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)c.count * sizeof(Vertex3)), v, GL_STREAM_DRAW);
                 stats_buf((size_t)c.count * sizeof(Vertex3));
             }
-            glDrawArrays(gl_prim(c.prim), 0, c.count);
+            glDrawArrays(gl_prim(c.prim), 0, drawCount);
         }
     }
     glDepthFunc(GL_LEQUAL);
@@ -2915,6 +3012,7 @@ static void upload_skin_pose(const Frame& f, const Cmd& c, const Frame* before, 
 static void stats_draw(int kind, int count) {
     s_stats.draws++;
     s_playDraws++;
+    s_playVerts += count;
     s_stats.verts += count;
     // kind: View enum (Other=0, Sky=1, Map=2, Model=3) -> map/model/sky/other
     const int slot = kind == (int)hal::gs::View::Map ? 0
@@ -2925,6 +3023,8 @@ static void stats_draw(int kind, int count) {
 
 static void play(const Frame& f, const Frame* before, float t) {
     s_playDraws = 0;
+    s_playVerts = 0;
+    s_playFx = 0;
     {
         static const int mipBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1 << 30) : 24;
         s_mipBudget = mipBudget;
@@ -2983,12 +3083,13 @@ static void play(const Frame& f, const Frame* before, float t) {
             set_wrap(d.c->tex, GL_REPEAT);
             if (d.c->meshKind == 1) {
                 MeshCacheEntry* e = ensure_static(d.c->cacheKey, d.c->tex,
-                                                  (const hal::gs::Vtx3*)d.c->src, d.c->count);
+                                                  (const hal::gs::Vtx3*)d.c->src, d.c->count, false);
                 if (!e) continue;
                 s_stats.staticHits++;
                 s_stats.staticSavedKB += (double)e->bytes / 1024.0;
                 bind_vao(e->vao);
-                glDrawArrays(gl_prim(d.c->prim), 0, d.c->count);
+                glDrawArrays(gl_prim(d.c->prim), 0,
+                             e->count < d.c->count ? e->count : d.c->count);
             } else {
                 const Vertex3* v = verts3(f, *d.c, before, t);
                 GLuint buf = fresh_vbo3(v, d.c->count);
@@ -3304,6 +3405,7 @@ static void play(const Frame& f, const Frame* before, float t) {
                 }
             }
             s_stats.fxCmds += (long)fxCmds;
+            s_playFx += fxCmds;
             s_stats.fxDraws += 1;
             if (fxCmds == 1) {
                 const Vertex3* v = verts3(f, c, before, t);
@@ -3416,13 +3518,15 @@ static void play(const Frame& f, const Frame* before, float t) {
             }
             maybe_mipmap(c.tex);
             GLuint freshBuf = 0;
+            int drawCount = c.count;
             FsLocs* Lp = nullptr;
             if (c.meshKind == 2) {
                 // GPU-skinned: persistent local verts, pose in the UBO.
                 MeshCacheEntry* e = ensure_skin(c.cacheKey, c.tex,
-                                                (const hal::gs::SkinVtx*)c.src, c.count);
+                                                (const hal::gs::SkinVtx*)c.src, c.count, false);
                 if (!e)
                     break;
+                if (e->count < drawCount) drawCount = e->count;
                 s_stats.skinHits++;
                 s_stats.skinDraws++;
                 Lp = &ensure_prog3d(s_programSkin, s_locsSkin);
@@ -3431,9 +3535,10 @@ static void play(const Frame& f, const Frame* before, float t) {
                 bind_vao(e->vao);
             } else if (c.meshKind == 1) {
                 MeshCacheEntry* e = ensure_static(c.cacheKey, c.tex,
-                                                  (const hal::gs::Vtx3*)c.src, c.count);
+                                                  (const hal::gs::Vtx3*)c.src, c.count, false);
                 if (!e)
                     break;
+                if (e->count < drawCount) drawCount = e->count;
                 s_stats.staticHits++;
                 s_stats.staticSavedKB += (double)e->bytes / 1024.0;
                 Lp = &ensure_prog3d(s_program3d, s_locs3d);
@@ -3446,7 +3551,7 @@ static void play(const Frame& f, const Frame* before, float t) {
             bind_tex(c.tex);
             set_wrap(c.tex, GL_REPEAT);     // model textures tile
             set_cutout(*Lp, cutout ? 1 : 0);
-            glDrawArrays(gl_prim(c.prim), 0, c.count);
+            glDrawArrays(gl_prim(c.prim), 0, drawCount);
             stats_draw(s_playKind, c.count);
             if (cutout) {
                 // The fringe: blended over what is there now, hiding nothing —
@@ -3454,7 +3559,7 @@ static void play(const Frame& f, const Frame* before, float t) {
                 set_cutout(*Lp, 2);
                 overlay(true);
                 ensure_prog3d(c.meshKind == 2 ? s_programSkin : s_program3d, *Lp);
-                glDrawArrays(gl_prim(c.prim), 0, c.count);
+                glDrawArrays(gl_prim(c.prim), 0, drawCount);
                 stats_draw(s_playKind, c.count);
                 overlay(false);
                 set_cutout(*Lp, 0);
@@ -4280,7 +4385,7 @@ PFN_glQueryCounterEXT pQueryCounter = nullptr;
 PFN_glGetQueryObjectivEXT pGetQueryObjectiv = nullptr;
 PFN_glGetQueryObjectui64vEXT pGetQueryObjectui64v = nullptr;
 bool s_gpuTimerTried = false, s_gpuTimerOk = false;
-struct GpuSlot { GLuint q[2] = {0, 0}; bool pending = false; };
+struct GpuSlot { GLuint q[3] = {0, 0, 0}; bool pending = false; };
 GpuSlot s_gpuRing[8];
 int s_gpuHead = 0;      // next slot to issue into
 void gpu_timer_init() {
@@ -4301,7 +4406,7 @@ void gpu_timer_init() {
         return;
     }
     for (GpuSlot& slot : s_gpuRing)
-        pGenQueries(2, slot.q);
+        pGenQueries(3, slot.q);
     s_gpuTimerOk = true;
 }
 void gpu_timer_begin() {
@@ -4313,13 +4418,21 @@ void gpu_timer_begin() {
         return;                 // ring full: skip this frame's sample
     pQueryCounter(slot.q[0], 0x8E28 /* GL_TIMESTAMP_EXT */);
 }
-void gpu_timer_end() {
+void gpu_timer_mid() {
     if (!s_gpuTimerOk)
         return;
     GpuSlot& slot = s_gpuRing[s_gpuHead];
     if (slot.pending)
         return;
     pQueryCounter(slot.q[1], 0x8E28 /* GL_TIMESTAMP_EXT */);
+}
+void gpu_timer_end() {
+    if (!s_gpuTimerOk)
+        return;
+    GpuSlot& slot = s_gpuRing[s_gpuHead];
+    if (slot.pending)
+        return;
+    pQueryCounter(slot.q[2], 0x8E28 /* GL_TIMESTAMP_EXT */);
     slot.pending = true;
     s_gpuHead = (s_gpuHead + 1) % 8;
 }
@@ -4332,20 +4445,30 @@ void gpu_timer_collect() {
         if (!slot.pending)
             continue;
         GLint avail = 0;
-        pGetQueryObjectiv(slot.q[1], 0x8867 /* GL_QUERY_RESULT_AVAILABLE_EXT */, &avail);
+        pGetQueryObjectiv(slot.q[2], 0x8867 /* GL_QUERY_RESULT_AVAILABLE_EXT */, &avail);
         if (!avail)
             continue;
         slot.pending = false;
         if (disjoint)
             continue;           // interval invalidated by a disjoint event
-        unsigned long long t0 = 0, t1 = 0;
+        unsigned long long t0 = 0, t1 = 0, t2 = 0;
         pGetQueryObjectui64v(slot.q[0], 0x8866 /* GL_QUERY_RESULT_EXT */, &t0);
         pGetQueryObjectui64v(slot.q[1], 0x8866 /* GL_QUERY_RESULT_EXT */, &t1);
-        const double ms = (double)(t1 - t0) / 1.0e6;   // unsigned: modular diff
+        pGetQueryObjectui64v(slot.q[2], 0x8866 /* GL_QUERY_RESULT_EXT */, &t2);
+        const double ms = (double)(t2 - t0) / 1.0e6;   // unsigned: modular diff
+        const double playMs = (double)(t1 - t0) / 1.0e6;
         if (ms >= 0.0 && ms <= 1000.0) {
             s_stats.gpuMs += ms;
             s_stats.gpuSamples++;
+            if (s_stats.gpuMsHist.size() < 4096) s_stats.gpuMsHist.push_back(ms);
+            if (playMs >= 0.0 && playMs <= ms) {
+                s_stats.gpuPlayMs += playMs;
+                s_stats.gpuBlitMs += ms - playMs;
+                s_stats.gpuPhaseSamples++;
+            }
+            s_lastGpuMs = ms;
             s_gpuEmaMs = s_gpuEmaMs < 0 ? ms : s_gpuEmaMs * 0.92 + ms * 0.08;
+            s_gpuEmaFastMs = s_gpuEmaFastMs < 0 ? ms : s_gpuEmaFastMs * 0.75 + ms * 0.25;
         }
     }
 }
@@ -4366,6 +4489,15 @@ void stats_tick() {
 #ifdef __ANDROID__
     core = sched_getcpu();
 #endif
+    const auto pct = [](std::vector<double> v, double q) {
+        if (v.empty()) return -1.0;
+        std::sort(v.begin(), v.end());
+        return v[std::min(v.size() - 1, (size_t)(q * (double)v.size()))];
+    };
+    const double ftP50 = pct(s_stats.frameMsHist, 0.50);
+    const double ftP95 = pct(s_stats.frameMsHist, 0.95);
+    const double ftMax = pct(s_stats.frameMsHist, 1.0);
+    const double gpuP95 = pct(s_stats.gpuMsHist, 0.95);
     printf("[stats] fps=%.1f frames=%d draws=%.0f culled=%.0f verts=%.0f "
            "logic=%.1fms play=%.1fms swap=%.1fms gpu=%.1fms core=%d "
            "buf=%.0f/%.0fKB kinds map=%.0f model=%.0f sky=%.0f other=%.0f "
@@ -4373,7 +4505,10 @@ void stats_tick() {
            "2d=%.0f->%.0f res=%dx%d tex=%.1fMB/%zu largest=%.0fKB "
            "mapcat op=%.0f/%.0fk cut=%.0f/%.0fk bl=%.0f/%.0fk mip=%d/%zu "
            "2dbrk t=%.0f p=%.0f z=%.0f o=%.0f inst=%.0f->%.0f "
-           "mapmerge=%d->%d fx=%.0f->%.0f\n",
+           "mapmerge=%d->%d fx=%.0f->%.0f "
+           "ft p50=%.1f p95=%.1f max=%.1f miss=%ld gpuP95=%.1f "
+           "gpuPlay=%.1f gpuBlit=%.1f sw tex=%.0f prog=%.0f "
+           "realloc=%ld/%.1fms\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -4394,7 +4529,12 @@ void stats_tick() {
            s_stats.break2d[2] / f, s_stats.break2d[3] / f,
            s_stats.instQuads / f, s_stats.instDraws / f,
            s_mapMergeBefore, s_mapMergeAfter,
-           s_stats.fxCmds / f, s_stats.fxDraws / f);
+           s_stats.fxCmds / f, s_stats.fxDraws / f,
+           ftP50, ftP95, ftMax, s_stats.missedDeadline, gpuP95,
+           s_stats.gpuPhaseSamples ? s_stats.gpuPlayMs / s_stats.gpuPhaseSamples : -1.0,
+           s_stats.gpuPhaseSamples ? s_stats.gpuBlitMs / s_stats.gpuPhaseSamples : -1.0,
+           s_stats.texSwitch / f, s_stats.progSwitch / f,
+           s_stats.reallocs, s_stats.reallocMaxMs);
     fflush(stdout);
     // File the window under the current map + slow-window alert.
     {
@@ -4414,11 +4554,13 @@ void stats_tick() {
             if (fps < 28.0) {
                 a.slow++;
                 printf("[perf] slow window map=%s fps=%.1f gpu=%.1fms play=%.1fms "
-                       "logic=%.1fms draws=%.0f mapDraws=%.0f mapcat op=%.0f cut=%.0f bl=%.0f\n",
+                       "logic=%.1fms draws=%.0f mapDraws=%.0f mapcat op=%.0f cut=%.0f bl=%.0f "
+                       "res=%dx%d fx=%.0f miss=%ld\n",
                        s_mapName.c_str(), fps, gpu, s_stats.playMs / f,
                        s_stats.logicMs / f, draws, mapDraws,
                        s_stats.mapCatDraws[0] / f, s_stats.mapCatDraws[1] / f,
-                       s_stats.mapCatDraws[2] / f);
+                       s_stats.mapCatDraws[2] / f, s_physW, s_physH,
+                       s_stats.fxCmds / f, s_stats.missedDeadline);
                 fflush(stdout);
             }
         }
@@ -4451,7 +4593,24 @@ static int pictures_per_frame() {
 static int rate_of_game() { return s_fps > 0 ? s_fps : 30; }
 
 void end_frame() {
+    if (s_frameBeginHook)
+        s_frameBeginHook();   // Beta 1: DRS/settings apply, before size_frame
     static double t0 = 0.0;             // when the frame before was shown (ms)
+    static double lastEndStart = 0.0;
+    {
+        const double startNow = stats_now();
+        const double interval = lastEndStart > 0 ? startNow - lastEndStart : 0;
+        lastEndStart = startNow;
+        if (interval > 0 && interval < 5000.0) {
+            if (s_stats.frameMsHist.size() < 4096)
+                s_stats.frameMsHist.push_back(interval);
+            const double deadline = (s_video.fps >= 60) ? 20.0 : 40.0;
+            if (interval > deadline)
+                s_stats.missedDeadline++;
+        }
+        s_framePerf.frameMs = interval;
+        s_framePerf.nowMs = startNow;
+    }
     const double period = 1000.0 / (double)(s_fps > 0 ? s_fps : 30);
     const auto now = []() { return (double)SDL_GetPerformanceCounter() * 1000.0 / (double)SDL_GetPerformanceFrequency(); };
     const auto wait_until = [&](double when) {
@@ -4466,6 +4625,8 @@ void end_frame() {
         logicMsFrame = stats_now() - s_logicStart;
     if (stats_enabled())
         s_stats.logicMs += logicMsFrame;
+    s_framePerf.logicMs = logicMsFrame;
+    s_framePerf.cmds = (int)s_cur.cmds.size();
     size_frame();
     const int n = pictures_per_frame();
     double lastPlayMs = 0;
@@ -4526,22 +4687,25 @@ void end_frame() {
 
     // Keep the finished frame: the next one is begun before the game's
     // update runs, and an effect may ask for "the picture on the screen".
-    if (s_lastFbo == 0) {
-        s_lastTex = create_texture(nullptr, s_physW, s_physH);
-        glGenFramebuffers(1, &s_lastFbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, s_lastFbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_lastTex, 0);
-    }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, s_fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_lastFbo);
-    glBlitFramebuffer(0, 0, s_physW, s_physH, 0, 0, s_physW, s_physH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    // (Lazily: see s_lastDirty — the copy is made by read_frame if asked.
+    // Note the gpuBlit timer phase now measures present() alone, which is
+    // the point: the copy's cost is gone from the steady state.)
+    s_lastDirty = true;
 
+    if (stats_enabled())
+        gpu_timer_mid();
     timed_present();
     if (stats_enabled()) {
         gpu_timer_end();
         gpu_timer_collect();
         s_stats.frames++;
     }
+    s_framePerf.gpuMs = s_lastGpuMs;
+    s_framePerf.gpuEmaFastMs = s_gpuEmaFastMs;
+    s_framePerf.draws = s_recentDraws;
+    s_framePerf.verts = s_playVerts;
+    s_framePerf.fxCmds = s_playFx;
+    s_framePerf.mapChangedMs = s_mapChangedMs;
     // The game logic is tied to its frame rate (30 fps NTSC, 25 PAL).
     wait_until(t0 + period);
     t0 += period;
@@ -4669,11 +4833,25 @@ u32 grab_frame() {
 // (At the game's own size whatever the frame's: what asks works on 640 × 448.)
 void read_frame(std::vector<u8>& rgba) {
     rgba.assign((size_t)s_width * s_height * 4, 0);
+    GLint was = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &was);
+    if (s_lastDirty) {
+        // The deferred copy (see s_lastDirty): s_fbo still holds the last
+        // played frame, at s_physW × s_physH, exactly as end_frame left it.
+        if (s_lastFbo == 0) {
+            s_lastTex = create_texture(nullptr, s_physW, s_physH);
+            glGenFramebuffers(1, &s_lastFbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, s_lastFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_lastTex, 0);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, s_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_lastFbo);
+        glBlitFramebuffer(0, 0, s_physW, s_physH, 0, 0, s_physW, s_physH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        s_lastDirty = false;
+    }
     if (s_lastFbo == 0)
         return;
     static GLuint small = 0, smallTex = 0;
-    GLint was = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &was);
     GLuint from = s_lastFbo;
     if (s_physW != s_width || s_physH != s_height) {
         if (small == 0) {
@@ -4722,6 +4900,7 @@ void destroy_texture(u32 tex) {
     s_texWrap.erase(tex);
     s_texSize.erase(tex);
     s_mipTex.erase(tex);
+    s_anisoTex.erase(tex);
     if (auto it = s_texBytes.find(tex); it != s_texBytes.end()) {
         s_texResident -= it->second;
         s_texBytes.erase(it);
@@ -5046,6 +5225,19 @@ void set_mipmap(bool on) {
            s_mipTex.size());
     fflush(stdout);
 }
+void set_anisotropy(float level) {
+    // 1 = off (the default; cost on Adreno 610 unmeasured, see apply_aniso).
+    // Applies lazily at each mipmapped texture's next 3D draw; turning it
+    // back to 1 does not undo textures already set (restart to A/B cleanly).
+    if (level < 1.0f)
+        level = 1.0f;
+    if (level == s_anisoLevel)
+        return;
+    s_anisoLevel = level;
+    printf("[GS] anisotropy level %.1fx (applies at next 3D draw per texture)\n",
+           (double)level);
+    fflush(stdout);
+}
 
 // Current map identity for the per-map perf summary (0.7).  Called by
 // the map loader; a change flushes the previous map's summary line.
@@ -5059,7 +5251,10 @@ void set_map_name(const char* path) {
             perf_summary_line(it->first, it->second);
     }
     s_mapName = name;
+    s_mapChangedMs = stats_now();
 }
+FramePerf frame_perf() { return s_framePerf; }
+void set_frame_begin_hook(void (*hook)()) { s_frameBeginHook = hook; }
 // Static-map batch counts before/after the supertile merge (0.7),
 // reported by the model builder; shown in [stats] as mapmerge=a->b.
 void note_map_merge(int before, int after) {

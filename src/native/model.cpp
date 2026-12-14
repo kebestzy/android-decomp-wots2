@@ -356,6 +356,7 @@ struct SkinModelCache {
     const sprites::Sheet* sheet = nullptr;
     const void* sheetData = nullptr;
     size_t sheetTextures = 0;
+    int sheetGeneration = -1;   // Sheet::generation (load/release)
     int generation = -1;
     std::vector<SkinBatch> batches;
 };
@@ -482,11 +483,13 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
         SkinModelCache& cache = g_skinModels[perfId];
         const int generation = texture_pack::generation();
         if (cache.sheet != sheet || cache.generation != generation ||
+            cache.sheetGeneration != (sheet ? sheet->generation : -1) ||
             cache.sheetData != (sheet ? (const void*)sheet->textures.data() : nullptr) ||
             cache.sheetTextures != (sheet ? sheet->textures.size() : 0)) {
             cache.sheet = sheet;
             cache.sheetData = sheet ? (const void*)sheet->textures.data() : nullptr;
             cache.sheetTextures = sheet ? sheet->textures.size() : 0;
+            cache.sheetGeneration = sheet ? sheet->generation : -1;
             cache.generation = generation;
             cache.batches.clear();
             for (int pass = 0; pass < 2; pass++)
@@ -583,6 +586,11 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
     std::vector<Batch>& batches = fixed ? fixedBatches : scratch;
     if (fixed && fixedBuilt && fixedGeneration != texture_pack::generation())
         fixedBuilt = false;         // (the texture pack was switched: other textures)
+    if (fixed && fixedBuilt &&
+        (fixedSheet != sheet ||
+         fixedSheetGeneration != (sheet ? sheet->generation : -1)))
+        fixedBuilt = false;         // (Beta 1: the sheet changed under the batches:
+                                    //  their GL texture ids may be given back)
     if (!fixed || !fixedBuilt) {
         batches.clear();
         // Map-draw merge (0.7, Claude report #6: bugyosyo sustained
@@ -620,10 +628,25 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
         // loading hitch) plus the audit counters the [mapmerge] log
         // line reports, so the phone log proves which key dimension
         // dominated and what the supertile bought.
-        std::map<std::tuple<u32, int, int, bool>, size_t> batchIndex;
-        std::set<std::tuple<u32, int, int, bool>> keys16;
+        std::map<std::tuple<u32, int, long long, bool>, size_t> batchIndex;
+        std::set<std::tuple<u32, int, long long, bool>> keys16;
         std::set<u32> auditTex;
-        std::set<int> auditBias, auditTile16, auditTile;
+        std::set<int> auditBias;
+        std::set<long long> auditTile16, auditTile;
+        // Tile key (Beta 1, §2.4): tileX and tileZ packed into separate
+        // halves — injective for negative coordinates, unlike the old
+        // tileX*4096+tileZ.  The tile is only a culling granularity: the
+        // graphics layer culls by each batch's actual vertex box
+        // (ensure_static/draw_mesh), never by this key, and every triangle
+        // keeps its texture/bias/overlay.  Grouping therefore cannot
+        // change the picture beyond the batch order the supertile merge
+        // already trades in (0.7).
+        const auto tile_key = [](float x, float z, float units) -> long long {
+            const int tx = (int)floorf(x / units);
+            const int tz = (int)floorf(z / units);
+            return ((long long)(unsigned int)tx << 32) | (unsigned int)tz;
+        };
+        std::vector<hal::gs::Vtx3> stripPoints;
         const bool audit = fixed && type == 3;
         for (int pass = 0; pass < 2; pass++)
         for (const Strip& strip : strips) {
@@ -632,7 +655,7 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
             const int number = (int)(&strip - strips.data());
             if (number < onlyFirst || number > onlyLast)
                 continue;
-            if (onlyFirst == onlyLast && hal::gs::frame_count() == 1)
+            if (onlyFirst == onlyLast && hal::gs::frame_count() == 1 && !strip.verts.empty())
                 printf("[viewer] strip %d: texture %u clut %u, %zu vertices, bone %d / %d, first at %.3f %.3f %.3f uv %.3f %.3f rgba %08x%s\n",
                        number, strip.texture, strip.clut, strip.verts.size(), strip.verts[0].b1, strip.verts[0].b2,
                        strip.verts[0].p1[0], strip.verts[0].p1[1], strip.verts[0].p1[2], strip.verts[0].u, strip.verts[0].v,
@@ -645,53 +668,16 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
                 rect.clutOffset = (u8)strip.clut;
                 tex = sheet->texture_for(rect);
             }
-            // The run this strip joins: the last one (a moving model keeps its
-            // order of drawing), or for a map any with the same key — and in
-            // the same 16-unit square of the map, so that what is out of view
-            // can be left out (the graphics layer culls by each run's box).
-            Batch* batch = nullptr;
-            const float tileUnits = pass == 1 ? 16.0f : mergeTile;
-            const int tile = fixed && !strip.verts.empty()
-                           ? (int)floorf(strip.verts[0].p1[0] / tileUnits) * 4096 +
-                                 (int)floorf(strip.verts[0].p1[2] / tileUnits)
-                           : 0;
-            if (audit && !strip.verts.empty()) {
-                const int tile16 = (int)floorf(strip.verts[0].p1[0] / 16.0f) * 4096 +
-                                   (int)floorf(strip.verts[0].p1[2] / 16.0f);
-                keys16.emplace(tex, bias, tile16, pass == 1);
-                auditTex.insert(tex);
-                auditBias.insert(bias);
-                auditTile16.insert(tile16);
-                auditTile.insert(tile);
-            }
-            if (fixed) {
-                const auto key = std::make_tuple(tex, bias, tile, pass == 1);
-                const auto it = batchIndex.find(key);
-                if (it != batchIndex.end()) {
-                    batch = &batches[it->second];
-                } else {
-                    batchIndex.emplace(key, batches.size());
-                    batches.emplace_back();
-                    batch = &batches.back();
-                    batch->tex = tex;
-                    batch->bias = bias;
-                    batch->tile = tile;
-                    batch->overlay = pass == 1;
-                }
-            } else if (!batches.empty() && batches.back().tex == tex && batches.back().bias == bias &&
-                       batches.back().overlay == (pass == 1)) {
-                batch = &batches.back();
-            }
-            if (batch == nullptr) {
-                batches.emplace_back();
-                batch = &batches.back();
-                batch->tex = tex;
-                batch->bias = bias;
-                batch->tile = tile;
-                batch->overlay = pass == 1;
-            }
-            hal::gs::Vtx3 window[2];        // the last two points of a strip
-            int index = 0;
+            // The strip's points first (Beta 1): the tile below is taken
+            // from ALL of them, not the first vertex's raw position.  A
+            // long strip (a road, a roof ridge) used to join the tile its
+            // first vertex happened to start in, stretching that batch's
+            // culling box across the map; its centroid tile groups it
+            // with the geometry it actually lies among.  Points are the
+            // transformed ones the batch will hold, so a bone translation
+            // is accounted for too.
+            stripPoints.clear();
+            stripPoints.reserve(strip.verts.size());
             for (const Vertex& v : strip.verts) {
                 float p[3] = {0, 0, 0};
                 const struct { const float* q; float w; int bone; } part[2] = {
@@ -729,24 +715,75 @@ void Model::draw(const float* pose, sprites::Sheet* shared, const Lighting* ligh
                     }
                     rgba = out;
                 }
-                const hal::gs::Vtx3 point = {p[0], p[1], p[2], v.u, v.v, rgba};
-                if (strip.list) {
-                    batch->verts.push_back(point);
-                } else {
-                    if (index >= 2) {
-                        batch->verts.push_back(window[0]);
-                        batch->verts.push_back(window[1]);
-                        batch->verts.push_back(point);
-                    }
-                    window[0] = window[1];
-                    window[1] = point;
+                stripPoints.push_back({p[0], p[1], p[2], v.u, v.v, rgba});
+            }
+            // The run this strip joins: the last one (a moving model keeps its
+            // order of drawing), or for a map any with the same key — and in
+            // the same supertile of the map, so that what is out of view
+            // can be left out (the graphics layer culls by each run's box).
+            Batch* batch = nullptr;
+            const float tileUnits = pass == 1 ? 16.0f : mergeTile;
+            long long tile = 0;
+            if (fixed && !stripPoints.empty()) {
+                double cx = 0.0, cz = 0.0;
+                for (const hal::gs::Vtx3& pt : stripPoints) {
+                    cx += pt.x;
+                    cz += pt.z;
                 }
-                index++;
+                const float mx = (float)(cx / (double)stripPoints.size());
+                const float mz = (float)(cz / (double)stripPoints.size());
+                tile = tile_key(mx, mz, tileUnits);
+                if (audit) {
+                    const long long tile16 = tile_key(mx, mz, 16.0f);
+                    keys16.emplace(tex, bias, tile16, pass == 1);
+                    auditTex.insert(tex);
+                    auditBias.insert(bias);
+                    auditTile16.insert(tile16);
+                    auditTile.insert(tile);
+                }
+            }
+            if (fixed) {
+                const auto key = std::make_tuple(tex, bias, tile, pass == 1);
+                const auto it = batchIndex.find(key);
+                if (it != batchIndex.end()) {
+                    batch = &batches[it->second];
+                } else {
+                    batchIndex.emplace(key, batches.size());
+                    batches.emplace_back();
+                    batch = &batches.back();
+                    batch->tex = tex;
+                    batch->bias = bias;
+                    batch->tile = tile;
+                    batch->overlay = pass == 1;
+                }
+            } else if (!batches.empty() && batches.back().tex == tex && batches.back().bias == bias &&
+                       batches.back().overlay == (pass == 1)) {
+                batch = &batches.back();
+            }
+            if (batch == nullptr) {
+                batches.emplace_back();
+                batch = &batches.back();
+                batch->tex = tex;
+                batch->bias = bias;
+                batch->tile = tile;
+                batch->overlay = pass == 1;
+            }
+            if (strip.list) {
+                batch->verts.insert(batch->verts.end(),
+                                    stripPoints.begin(), stripPoints.end());
+            } else {
+                for (size_t i = 2; i < stripPoints.size(); i++) {
+                    batch->verts.push_back(stripPoints[i - 2]);
+                    batch->verts.push_back(stripPoints[i - 1]);
+                    batch->verts.push_back(stripPoints[i]);
+                }
             }
         }
         if (fixed) {
             fixedBuilt = true;
             fixedGeneration = texture_pack::generation();
+            fixedSheet = sheet;
+            fixedSheetGeneration = sheet ? sheet->generation : -1;
             if (audit) {
                 size_t verts = 0, overlayBatches = 0;
                 for (const Batch& b : batches) {

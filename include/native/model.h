@@ -80,13 +80,19 @@ struct Model {
     struct Batch {
         u32 tex = 0;
         int bias = 0;
-        int tile = 0;               // a map's: which 16 × 16 square it lies in (so that it can be culled)
+        long long tile = 0;         // a map's: tileX<<32|tileZ of the supertile it lies in (culling granularity only)
         bool overlay = false;
         std::vector<hal::gs::Vtx3> verts;
     };
     std::vector<Batch> fixedBatches;
     bool fixedBuilt = false;
     int  fixedGeneration = 0;   // texture_pack::generation() when they were made
+    // The sheet the fixed batches took their GL texture ids from, and its
+    // generation then (Beta 1): a different sheet, or the same sheet
+    // loaded/released since, invalidates them instead of drawing black
+    // with given-back texture ids.
+    const sprites::Sheet* fixedSheet = nullptr;
+    int  fixedSheetGeneration = -1;
 };
 
 // A motion pack (.mtp) — see tools/mtp.py for the format.

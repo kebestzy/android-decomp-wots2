@@ -42,9 +42,21 @@ u8 get_right_y(u32 port);
 
 // Is there anything to read on this port?  (Port 0 always: the keyboard.)
 bool connected(u32 port);
+// A physical gamepad on this port (Bluetooth / USB-OTG / dongle via SDL;
+// generic pads without an SDL mapping get a positional fallback), and its
+// name for status UI ("" when none).  Connect/disconnect are logged [PAD].
+bool gamepad_connected(u32 port);
+const char* gamepad_name(u32 port);
 // The two motors of a DualShock: the small one is on or off, the big one has
 // a strength.  Lasts until told otherwise (the game sends it every frame).
 void rumble(u32 port, bool small, u8 big);
+// Rumble routing (Beta 1): 0 = off, 1 = gamepad only, 2 = phone only,
+// 3 = legacy auto (pad when connected, else phone; the default).
+// WOTS2_RUMBLE_MODE sets the initial value.  Saved pad remappings are
+// read from pad_mappings.txt (cwd = app files dir on Android, or
+// $WOTS2_PAD_MAPPINGS) and reloaded live when the file changes.
+void set_rumble_mode(int mode);
+int rumble_mode();
 
 #ifdef __ANDROID__
 // Touch overlay state, written from the Android UI thread and merged into

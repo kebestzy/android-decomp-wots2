@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -59,7 +60,12 @@ static bool decode_next(Stream& st) {
             st.chunk = 0;
             continue;
         }
-        st.pcm.assign((size_t)blocks * 28 * 2, 0);
+        // Persistent buffer (Beta 1, §2.3): this runs in the audio
+        // callback, where allocation can crackle.  resize() only grows
+        // capacity once (stream_open pre-sizes it); the zero-fill matches
+        // the old assign() exactly, so a mono/short group sounds the same.
+        st.pcm.resize((size_t)blocks * 28 * 2);
+        std::fill(st.pcm.begin(), st.pcm.end(), (s16)0);
         bool end = false;
         for (int ch = 0; ch < st.channels && ch < 2; ch++) {
             const u8* p = &st.body[base + (size_t)ch * st.interleave];
@@ -252,6 +258,10 @@ bool stream_open(int slot, const char* path, u64 offset) {
         return false;
     }
     fresh.open = true;
+    // Pre-size the decode buffer here (game thread) so decode_next in the
+    // audio callback never allocates, even for the first chunk group.
+    fresh.pcm.resize((size_t)(fresh.interleave / 16) * 28 * 2);
+    fresh.pcmPos = fresh.pcm.size();   // nothing decoded yet
     SDL_LockAudioDevice(s_audio_dev);
     s_streams[slot] = std::move(fresh);
     SDL_UnlockAudioDevice(s_audio_dev);
@@ -263,6 +273,17 @@ void stream_start(int slot, bool loop, bool fade_in) {
     SDL_LockAudioDevice(s_audio_dev);
     Stream& st = s_streams[slot];
     if (st.open) {
+        if (st.ended) {
+            // Restart a finished stream (Beta 1, §2.3): it used to stay
+            // silent until reopened.  Only the ended case resets, so a
+            // start() on a playing stream still does not restart the track.
+            st.chunk = 0;
+            st.pcmPos = st.pcm.size();
+            st.phase = 0.0;
+            st.hist[0][0] = st.hist[0][1] = st.hist[1][0] = st.hist[1][1] = 0;
+            st.ended = false;
+            st.paused = false;
+        }
         st.loop = loop;
         st.playing = true;
         st.gain = fade_in ? 0.0f : 1.0f;
