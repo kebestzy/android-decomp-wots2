@@ -1,10 +1,12 @@
 #include "hal/pad.h"
+#include "hal/pad_filter.h"
 #include <SDL2/SDL.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <map>
 #include <set>
 #include <string>
 #include <sys/stat.h>
@@ -193,6 +195,22 @@ static bool load_pad_mappings(bool force) {
                 continue;
             }
             const std::string mapping = m.substr(first);
+            // A remap saved before the Beta 2 filter existed can name a
+            // non-gamepad (the Beta 1 remap UI offered uinput-fpc, the
+            // fingerprint sensor, as the first "pad").  Never register
+            // it: the device filter in scan_controllers would refuse to
+            // open it anyway, and this keeps SDL's mapping table clean.
+            char rejectToken[32] = {};
+            if (!pendingName.empty() &&
+                hal::padfilter::name_reject_token(pendingName.c_str(),
+                                                  rejectToken,
+                                                  sizeof rejectToken)) {
+                printf("[PAD] ignored saved remap for non-gamepad device: "
+                       "%s (token %s)\n", pendingName.c_str(), rejectToken);
+                fflush(stdout);
+                pendingName.clear();
+                continue;
+            }
             s_userMappings.push_back({pendingName, mapping});
             pendingName.clear();
             if (SDL_GameControllerAddMapping(mapping.c_str()) < 0)
@@ -294,6 +312,70 @@ static void close_pad(int port, const char* why) {
     s_padGeneric[port] = false;
 }
 
+// ── Non-gamepad filter (Beta 2) ──────────────────────────────────────────
+// SDL's Android driver registers anything with SOURCE_DPAD / joystick
+// class as a joystick, and SDL then invents a game-controller mapping for
+// anything with a face-button bit — so the Xiaomi fingerprint sensor
+// "uinput-fpc" (1 button, 0 axes) took port 0 in Beta 1 and the real
+// GameSir/Xbox pad landed on port 1, which the game never reads.  Every
+// candidate is classified by hal/pad_filter.h (name tokens + SDL
+// capability + the Android GUID button/axis masks) before a user remap,
+// the generic fallback, or a port is considered.  Verdicts are cached by
+// GUID+name: capability does not change for a device, and an ignored
+// device is logged once instead of every scan.
+struct Probe {
+    hal::padfilter::Verdict verdict;
+    int buttons = 0, axes = 0, hats = 0;
+};
+static std::map<std::string, Probe> s_probeCache;
+
+static Probe probe_device(int index, const std::string& guid,
+                          const char* name) {
+    const std::string key = guid + "|" + (name ? name : "");
+    const auto cached = s_probeCache.find(key);
+    if (cached != s_probeCache.end())
+        return cached->second;
+    hal::padfilter::Info info;
+    info.name = name ? name : "";
+    if (SDL_Joystick* joy = SDL_JoystickOpen(index)) {
+        info.buttons = SDL_JoystickNumButtons(joy);
+        info.axes = SDL_JoystickNumAxes(joy);
+        info.hats = SDL_JoystickNumHats(joy);
+        SDL_JoystickClose(joy);
+    }
+#ifdef __ANDROID__
+    // Android GUID layout (SDL_sysjoystick.c): the last four bytes are
+    // the capability bits SDL itself uses to invent mappings,
+    // guid16[6] = button_mask, guid16[7] = axis_mask.
+    const SDL_JoystickGUID raw = SDL_JoystickGetDeviceGUID(index);
+    info.buttonMask = raw.data[12] | (raw.data[13] << 8);
+    info.axisMask = raw.data[14] | (raw.data[15] << 8);
+#endif
+    Probe probe;
+    probe.verdict = hal::padfilter::classify(info);
+    probe.buttons = info.buttons;
+    probe.axes = info.axes;
+    probe.hats = info.hats;
+    if (!probe.verdict.accept) {
+        printf("[PAD] ignored: %s (%s) vendor=%04x product=%04x "
+               "buttons=%d axes=%d hats=%d buttonMask=%04x axisMask=%04x "
+               "-- %s%s%s%s\n",
+               info.name, guid.c_str(),
+               SDL_JoystickGetDeviceVendor(index),
+               SDL_JoystickGetDeviceProduct(index),
+               info.buttons, info.axes, info.hats,
+               info.buttonMask < 0 ? 0 : info.buttonMask,
+               info.axisMask < 0 ? 0 : info.axisMask,
+               probe.verdict.reason,
+               probe.verdict.token[0] ? " (token " : "",
+               probe.verdict.token[0] ? probe.verdict.token : "",
+               probe.verdict.token[0] ? ")" : "");
+        fflush(stdout);
+    }
+    s_probeCache[key] = probe;
+    return probe;
+}
+
 static void scan_controllers() {
     // A scripted run (debug) is steered by its script alone: a controller
     // that happens to be plugged in — and in somebody's hands — stays out.
@@ -310,14 +392,43 @@ static void scan_controllers() {
     for (int port = 0; port < 2; port++)
         if (s_pads[port] && !SDL_GameControllerGetAttached(s_pads[port]))
             close_pad(port, "detached");
+    // Player 1 is always port 0: if the port 0 pad went away, the
+    // remaining real pad takes its place instead of staying on port 1,
+    // which the game never reads.
+    if (!s_pads[0] && s_pads[1]) {
+        s_pads[0] = s_pads[1];
+        s_padName[0] = s_padName[1];
+        s_padGuid[0] = s_padGuid[1];
+        s_padGeneric[0] = s_padGeneric[1];
+        s_pads[1] = nullptr;
+        s_padName[1].clear();
+        s_padGuid[1].clear();
+        s_padGeneric[1] = false;
+        printf("[PAD] port 1 -> port 0: %s (%s) (player 1)\n",
+               s_padName[0].c_str(), s_padGuid[0].c_str());
+        fflush(stdout);
+    }
     if (s_pads[0] && s_pads[1])
         return;
     for (int i = 0; i < SDL_NumJoysticks(); i++) {
+        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(i);
+        bool open = false;
+        for (SDL_GameController* pad : s_pads)
+            if (pad && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) == id)
+                open = true;
+        if (open)
+            continue;
+        // Non-gamepads (fingerprint/sensor/keyboard/virtual) never get
+        // a port, a user remap, or the generic fallback.  This runs
+        // before SDL_IsGameController is trusted, because SDL invents
+        // mappings for such devices on Android (see pad_filter.h).
+        const char* jname = SDL_JoystickNameForIndex(i);
+        const std::string guid = guid_string(SDL_JoystickGetDeviceGUID(i));
+        if (!probe_device(i, guid, jname).verdict.accept)
+            continue;
         // A saved remap for a device of this name, re-registered under
         // the GUID SDL reports here (see s_userMappings).
         if (!s_userMappings.empty()) {
-            const char* jname = SDL_JoystickNameForIndex(i);
-            const std::string guid = guid_string(SDL_JoystickGetDeviceGUID(i));
             for (const UserMapping& um : s_userMappings) {
                 if (um.name.empty() || !jname || um.name != jname)
                     continue;
@@ -338,13 +449,6 @@ static void scan_controllers() {
                 continue;
             generic = true;
         }
-        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(i);
-        bool open = false;
-        for (SDL_GameController* pad : s_pads)
-            if (pad && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) == id)
-                open = true;
-        if (open)
-            continue;
         for (int port = 0; port < 2; port++)
             if (!s_pads[port]) {
                 s_pads[port] = SDL_GameControllerOpen(i);

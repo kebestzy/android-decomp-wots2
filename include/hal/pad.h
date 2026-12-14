@@ -45,6 +45,9 @@ bool connected(u32 port);
 // A physical gamepad on this port (Bluetooth / USB-OTG / dongle via SDL;
 // generic pads without an SDL mapping get a positional fallback), and its
 // name for status UI ("" when none).  Connect/disconnect are logged [PAD].
+// Non-gamepads SDL enumerates anyway (fingerprint sensor, accelerometer,
+// keyboard, virtual input) are filtered out before port assignment —
+// see hal/pad_filter.h — so the first real pad is always port 0.
 bool gamepad_connected(u32 port);
 const char* gamepad_name(u32 port);
 // The two motors of a DualShock: the small one is on or off, the big one has

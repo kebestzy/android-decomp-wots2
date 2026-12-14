@@ -1,5 +1,6 @@
 #define GL_GLEXT_PROTOTYPES
 #include "hal/gs.h"
+#include "hal/alpha_opaque.h"
 #include <SDL2/SDL.h>
 #ifdef __ANDROID__
 // Native OpenGL ES 3.0, no desktop-GL shim: the renderer is shader-based
@@ -534,9 +535,42 @@ void main() {
 }
 )";
 
+// The classic (uKind == 0) picture with no discard at all, for draws
+// proven fully opaque (Beta 2, hal/alpha_opaque.h): every texel alpha
+// 255 and every vertex alpha >= 1, so the alpha-ref discard above can
+// never fire and Normal blending is the identity; the caller also
+// proves the fog-far discard cannot fire (fog off, or the mesh box
+// nearer than the fog far) and disables blending, which is what lets
+// Adreno's early-z / hidden-surface removal engage on the map/model
+// draws that dominate the heavy scenes.  The arithmetic is the classic
+// branch of kFragmentShader3d verbatim: clamp, fog mix, oDist.
+static const char* kFragmentShader3dFast = R"(#version 330 core
+in vec2 vUv;
+in vec4 vColor;
+in float vDepth;
+in vec3 vWorld;
+uniform sampler2D uTex;
+uniform vec4 uFog;          // A, B, far distance, on
+uniform vec3 uFogColor;
+layout(location = 0) out vec4 oColor;
+layout(location = 1) out vec4 oDist;
+void main() {
+    vec4 c = clamp(texture(uTex, vUv) * vColor, 0.0, 1.0);
+    if (uFog.w > 0.5) {
+        float clear = clamp(uFog.x + uFog.y / max(vDepth, 0.001), 0.0, 1.0);
+        c.rgb = mix(uFogColor, c.rgb, clear);
+    }
+    oColor = c;
+    oDist = vec4(vDepth, vDepth, vDepth, 1.0);
+}
+)";
+
 // 3D program: positions through a matrix.
 static GLuint s_program3d = 0, s_vao3d = 0, s_vbo3d = 0, s_depth = 0;
 static GLuint s_programSkin = 0, s_boneUbo = 0;
+// Proven-opaque variants (same vertex shaders, kFragmentShader3dFast);
+// 0 if linking failed, which disables the lever.
+static GLuint s_program3dFast = 0, s_programSkinFast = 0;
 // Uniform locations of the two programs that share the 3D fragment shader
 // (plain and skinned); view/lighting uniforms are uploaded lazily to
 // whichever of them a view actually draws with.
@@ -554,7 +588,7 @@ struct FsLocs {
     float alphaRefSet = -1.0f; // last uAlphaRef uploaded
     bool viewDirty = true, lightDirty = true;
 };
-static FsLocs s_locs3d, s_locsSkin;
+static FsLocs s_locs3d, s_locsSkin, s_locs3dFast, s_locsSkinFast;
 static float  s_fog[4] = {0, 0, 0, 0}, s_fogColor[3] = {0, 0, 0};
 struct Vertex3 { float x, y, z, u, v, r, g, b, a; };
 
@@ -753,6 +787,12 @@ static std::set<u32> s_live;
 // kept it, since what lay behind could no longer draw there: a pale outline
 // round every blade of grass (user's report, the magistrate's yard).
 static std::set<u32> s_cutout;
+// Textures whose every texel alpha is 255 (Beta 2): with vertex alpha
+// >= 1 as well, the draw is proven opaque and may skip blend + discard
+// (hal/alpha_opaque.h).  Filled by create_texture's alpha scan; a
+// compressed (texture-pack) texture is never in here -- its alpha is
+// not scanned, so it keeps the old path.
+static std::set<u32> s_texOpaque;
 static bool s_overlayOn = false;
 static void check_live(u32 tex, const char* what) {
     static std::set<u32> told;
@@ -794,6 +834,7 @@ struct MeshCacheEntry {
     GLuint vao = 0, vbo = 0;
     int count = 0;
     u32 tex = 0;
+    bool vertOpaque = false;   // every vertex alpha >= 1 (Beta 2, scanned at upload)
     const void* src = nullptr;
     size_t bytes = 0;
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
@@ -824,6 +865,14 @@ struct Stats {
     // twice for the two passes), 2 blended overlay (deferred group).
     long mapCatDraws[3] = {};
     long mapCatVerts[3] = {};
+    // Beta 2 blend/discard lever: Mesh draws in the candidate category
+    // (not overlay/cutout, Normal blend, classic kind, not in target)
+    // vs the subset proven opaque and actually drawn blend-off with the
+    // no-discard program; fogBlock = proven subset the fog-far gate
+    // held back.  blendOff=<fast>/<category> in [stats].
+    long blendOffDraws = 0, blendOffVerts = 0;
+    long opaqueCatDraws = 0, opaqueCatVerts = 0;
+    long fogBlockDraws = 0;
     // Beta 1 fase 1 instrumentasi: distribusi, bukan cuma rata-rata.
     std::vector<double> frameMsHist, gpuMsHist;
     long missedDeadline = 0;   // frame interval > 40 ms (30 fps) / > 20 (60)
@@ -922,7 +971,9 @@ static void state_reset() {
     s_stateDepthMask = s_stateDepthTest = s_stateBlendMode = -1;
     s_stateBias = -999;
     s_locs3d.cutoutSet = s_locsSkin.cutoutSet = -1;
+    s_locs3dFast.cutoutSet = s_locsSkinFast.cutoutSet = -1;
     s_locs3d.alphaRefSet = s_locsSkin.alphaRefSet = -1.0f;
+    s_locs3dFast.alphaRefSet = s_locsSkinFast.alphaRefSet = -1.0f;
 }
 static void use_program(GLuint prog) {
     if (s_stateProg != prog) {
@@ -1032,9 +1083,11 @@ static MeshCacheEntry* ensure_static(unsigned long long key, u32 tex,
     e.bytes = (size_t)count * sizeof(Vertex3);
     e.lastUse = s_frame;
     std::vector<Vertex3> conv((size_t)count);
+    e.vertOpaque = count > 0;
     for (int i = 0; i < count; i++) {
         float c[4];
         unpack(verts[i].rgba, c, tex != 0);
+        e.vertOpaque = e.vertOpaque && hal::gs::alpha::vertex_alpha_full(verts[i].rgba);
         conv[(size_t)i] = {verts[i].x, verts[i].y, verts[i].z, verts[i].u, verts[i].v,
                            c[0], c[1], c[2], c[3]};
         const float pp[3] = {verts[i].x, verts[i].y, verts[i].z};
@@ -1091,6 +1144,9 @@ static MeshCacheEntry* ensure_skin(unsigned long long key, u32 tex,
     e.src = verts;
     e.bytes = (size_t)count * sizeof(hal::gs::SkinVtx);
     e.lastUse = s_frame;
+    e.vertOpaque = count > 0;
+    for (int i = 0; i < count && e.vertOpaque; i++)
+        e.vertOpaque = hal::gs::alpha::vertex_alpha_full(verts[i].rgba);
     glGenVertexArrays(1, &e.vao);
     glBindVertexArray(e.vao);
     s_stateVao = e.vao;
@@ -1230,6 +1286,33 @@ static void apply_blend(int mode) {
         glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE);
         break;
+    }
+}
+// Beta 2 proven-opaque lever: blend off for one draw (or a run of
+// them -- the state stays off across consecutive fast draws and is
+// restored by blend_restore() before anything that blends: a non-fast
+// Mesh, the deferred overlay flush, state_2d).  The recorded blend
+// mode is untouched, so restoring is just re-enabling; apply_blend
+// also re-enables when a Blend op arrives while off.  Never used
+// inside the target texture, where blend is off by design.
+// Kill switch: WOTS2_NO_BLENDOFF (read lazily, so the Android glue can
+// setenv it before the game starts) or hal::gs::set_blend_off(false)
+// (settings debug_no_blendoff, live).
+static bool s_blendOffOn = true;
+static bool blend_off_enabled() {
+    static const bool envOff = getenv("WOTS2_NO_BLENDOFF") != nullptr;
+    return s_blendOffOn && !envOff;
+}
+static void blend_off() {
+    if (s_stateBlendOn) {
+        glDisable(GL_BLEND);
+        s_stateBlendOn = false;
+    }
+}
+static void blend_restore() {
+    if (!s_stateBlendOn) {
+        glEnable(GL_BLEND);
+        s_stateBlendOn = true;
     }
 }
 static void set_filter(GLuint tex) {
@@ -2238,6 +2321,7 @@ static void lighting_begin(const Frame& f, const Frame* before, float t) {
     }
     s_litU.lights = n;
     s_locs3d.lightDirty = s_locsSkin.lightDirty = true;
+    s_locs3dFast.lightDirty = s_locsSkinFast.lightDirty = true;
 }
 
 // The world is drawn: occlusion, glow and grade, through a copy.
@@ -2839,6 +2923,7 @@ static void state_3d(const float* mvp, float xscale, int kind = 0) {
     memcpy(s_viewFogColor, s_fogColor, sizeof s_viewFogColor);
     s_alphaRef3dVal = 0.5f;
     s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
+    s_locs3dFast.viewDirty = s_locsSkinFast.viewDirty = true;
     set_depth_test(true);
     glDepthFunc(GL_LEQUAL);
     set_depth_mask(true);
@@ -2887,11 +2972,15 @@ static void overlay(bool on) {
     dist_buffers(s_viewDist && !on);    // (a blended overlay hides nothing: no distance)
     set_depth_mask(!on);
     s_alphaRef3dVal = on ? 0.02f : 0.5f;
+    if (on && !s_inTarget)
+        blend_restore();   // an overlay blends, whatever a fast draw left
 }
 static void state_2d() {
     s_viewDist = false;
     bias(0);
     overlay(false);
+    if (!s_inTarget)
+        blend_restore();   // 2D blends; only the target draws unblended
     set_depth_test(false);
     use_program(s_program);
     bind_vao(s_vao);
@@ -2967,11 +3056,15 @@ static bool culled(const Cmd& c, const Frame* before) {
 
 
 // Upload a skinned draw's pose (bones UBO + light uniforms), once per pose
-// per play.  Between pictures the pose is lerped from the matching draw of
+// per play and program (the proven-opaque skin program has its own
+// uniform locations, so the same pose drawn through both uploads twice).
+// Between pictures the pose is lerped from the matching draw of
 // the frame before, like the vertices used to be.
 static long long s_lastSkinPose = -1;
-static void upload_skin_pose(const Frame& f, const Cmd& c, const Frame* before, float t) {
-    const long long key = ((long long)c.i << 1) | (before != nullptr && c.lerp ? 1 : 0);
+static void upload_skin_pose(const Frame& f, const Cmd& c, const Frame* before, float t,
+                             FsLocs& L, bool fast) {
+    const long long key = ((long long)c.i << 2) | (before != nullptr && c.lerp ? 2 : 0) |
+                          (fast ? 1 : 0);
     if (key == s_lastSkinPose)
         return;
     s_lastSkinPose = key;
@@ -3003,11 +3096,11 @@ static void upload_skin_pose(const Frame& f, const Cmd& c, const Frame* before, 
     glBufferData(GL_UNIFORM_BUFFER, sizeof bones, bones, GL_STREAM_DRAW);
     stats_buf(sizeof bones);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, s_boneUbo);
-    glUniform1i(s_locsSkin.boneCount, pose.boneCount);
-    glUniform3fv(s_locsSkin.skinAmbient, 1, light.ambient);
-    glUniform3fv(s_locsSkin.skinTint, 1, light.tint);
-    glUniform3fv(s_locsSkin.skinDir, 3, &light.dir[0][0]);
-    glUniform3fv(s_locsSkin.skinColour, 3, &light.colour[0][0]);
+    glUniform1i(L.boneCount, pose.boneCount);
+    glUniform3fv(L.skinAmbient, 1, light.ambient);
+    glUniform3fv(L.skinTint, 1, light.tint);
+    glUniform3fv(L.skinDir, 3, &light.dir[0][0]);
+    glUniform3fv(L.skinColour, 3, &light.colour[0][0]);
 }
 static void stats_draw(int kind, int count) {
     s_stats.draws++;
@@ -3063,7 +3156,10 @@ static void play(const Frame& f, const Frame* before, float t) {
     std::vector<Deferred> deferred;
     int curBias = 0;
     const auto flush = [&]() {
-        if (deferred.empty() || s_inTarget)
+        if (s_inTarget)
+            return;
+        blend_restore();   // deferred overlay / 2D / fx / post all blend
+        if (deferred.empty())
             return;
         float fog[4], fogColor[3];
         memcpy(fog, s_fog, sizeof fog);
@@ -3412,6 +3508,7 @@ static void play(const Frame& f, const Frame* before, float t) {
                 state_3d(kIdentity, 1.0f);
                 memcpy(s_viewFog, kNoFog, sizeof s_viewFog);
                 s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
+                s_locs3dFast.viewDirty = s_locsSkinFast.viewDirty = true;
                 overlay(true);
                 FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
                 set_cutout(L, 0);
@@ -3464,6 +3561,7 @@ static void play(const Frame& f, const Frame* before, float t) {
             state_3d(kIdentity, 1.0f);
             memcpy(s_viewFog, kNoFog, sizeof s_viewFog);
             s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
+            s_locs3dFast.viewDirty = s_locsSkinFast.viewDirty = true;
             overlay(true);
             FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
             set_cutout(L, 0);
@@ -3520,33 +3618,111 @@ static void play(const Frame& f, const Frame* before, float t) {
             GLuint freshBuf = 0;
             int drawCount = c.count;
             FsLocs* Lp = nullptr;
+            bool vertOpaque = false;
+            MeshCacheEntry* entry = nullptr;
+            const Vertex3* dynVerts = nullptr;
             if (c.meshKind == 2) {
                 // GPU-skinned: persistent local verts, pose in the UBO.
-                MeshCacheEntry* e = ensure_skin(c.cacheKey, c.tex,
-                                                (const hal::gs::SkinVtx*)c.src, c.count, false);
-                if (!e)
+                entry = ensure_skin(c.cacheKey, c.tex,
+                                    (const hal::gs::SkinVtx*)c.src, c.count, false);
+                if (!entry)
                     break;
-                if (e->count < drawCount) drawCount = e->count;
+                if (entry->count < drawCount) drawCount = entry->count;
                 s_stats.skinHits++;
                 s_stats.skinDraws++;
-                Lp = &ensure_prog3d(s_programSkin, s_locsSkin);
-                upload_skin_pose(f, c, before, t);
-                glUniform1i(s_locsSkin.skinTextured, c.tex != s_white ? 1 : 0);
-                bind_vao(e->vao);
+                vertOpaque = entry->vertOpaque;
             } else if (c.meshKind == 1) {
-                MeshCacheEntry* e = ensure_static(c.cacheKey, c.tex,
-                                                  (const hal::gs::Vtx3*)c.src, c.count, false);
-                if (!e)
+                entry = ensure_static(c.cacheKey, c.tex,
+                                      (const hal::gs::Vtx3*)c.src, c.count, false);
+                if (!entry)
                     break;
-                if (e->count < drawCount) drawCount = e->count;
+                if (entry->count < drawCount) drawCount = entry->count;
                 s_stats.staticHits++;
-                s_stats.staticSavedKB += (double)e->bytes / 1024.0;
-                Lp = &ensure_prog3d(s_program3d, s_locs3d);
-                bind_vao(e->vao);
+                s_stats.staticSavedKB += (double)entry->bytes / 1024.0;
+                vertOpaque = entry->vertOpaque;
             } else {
-                Lp = &ensure_prog3d(s_program3d, s_locs3d);
-                const Vertex3* v = verts3(f, c, before, t);
-                freshBuf = fresh_vbo3(v, c.count);
+                dynVerts = verts3(f, c, before, t);
+                vertOpaque = c.count > 0;
+                for (int i = 0; i < c.count && vertOpaque; i++)
+                    vertOpaque = hal::gs::alpha::vertex_alpha_full_f(dynVerts[i].a);
+            }
+            // Beta 2 proven-opaque lever (hal/alpha_opaque.h for the
+            // proof): texture alpha all 255 (scanned at upload) and
+            // vertex alpha all >= 1 (scanned at cache upload, or just
+            // above for a dynamic draw, lerped verts included) make the
+            // alpha discard unreachable and Normal blending the
+            // identity, so the draw goes out blend-off through the
+            // no-discard program -- early-z/HSR territory on Adreno.
+            // The fog-far discard must also be unreachable: fog off, or
+            // (map/model world box) the whole box nearer than fog far.
+            const bool category = !s_overlayOn && !cutout && !s_inTarget &&
+                                  curBlend == (int)hal::gs::Blend::Normal &&
+                                  s_viewKind == 0;
+            bool fogOk = s_viewFog[3] <= 0.5f;
+            if (!fogOk && s_playEyeSet &&
+                (s_playKind == (int)hal::gs::View::Map ||
+                 s_playKind == (int)hal::gs::View::Model)) {
+                float lo[3], hi[3];
+                mesh_box(c, before, lo, hi);
+                fogOk = hal::gs::alpha::box_before_fog_far(s_playEye, lo, hi, s_viewFog[2]);
+                if (fogOk && before != nullptr && t < 1.0f) {
+                    // A picture in between: the view matrix is lerped, so
+                    // its eye lies between the two frames' eyes.  Distance
+                    // to the box is convex in the eye, so checking the
+                    // other endpoint too bounds the whole segment.
+                    if (!before->world.set) {
+                        fogOk = false;
+                    } else {
+                        const float* v = before->world.view;
+                        float eyeBefore[3];
+                        for (int k = 0; k < 3; k++)
+                            eyeBefore[k] = -(v[12] * v[k * 4] + v[13] * v[k * 4 + 1] +
+                                             v[14] * v[k * 4 + 2]);
+                        fogOk = hal::gs::alpha::box_before_fog_far(eyeBefore, lo, hi,
+                                                                   s_viewFog[2]);
+                    }
+                }
+            }
+            hal::gs::alpha::FastGate gate;
+            gate.enabled = blend_off_enabled() &&
+                           (c.meshKind == 2 ? s_programSkinFast : s_program3dFast) != 0;
+            gate.texOpaque = s_texOpaque.count(c.tex) != 0;
+            gate.vertOpaque = vertOpaque;
+            gate.cutout = cutout;
+            gate.overlay = s_overlayOn;
+            gate.blendNormal = curBlend == (int)hal::gs::Blend::Normal;
+            gate.inTarget = s_inTarget;
+            gate.classicKind = s_viewKind == 0;
+            gate.fogOk = fogOk;
+            const bool fast = hal::gs::alpha::fast_opaque_eligible(gate);
+            if (category) {
+                s_stats.opaqueCatDraws++;
+                s_stats.opaqueCatVerts += drawCount;
+                if (fast) {
+                    s_stats.blendOffDraws++;
+                    s_stats.blendOffVerts += drawCount;
+                } else if (gate.texOpaque && gate.vertOpaque && !fogOk) {
+                    s_stats.fogBlockDraws++;
+                }
+            }
+            if (fast)
+                blend_off();
+            else if (!s_inTarget)
+                blend_restore();
+            if (c.meshKind == 2) {
+                Lp = fast ? &ensure_prog3d(s_programSkinFast, s_locsSkinFast)
+                          : &ensure_prog3d(s_programSkin, s_locsSkin);
+                upload_skin_pose(f, c, before, t, *Lp, fast);
+                glUniform1i(Lp->skinTextured, c.tex != s_white ? 1 : 0);
+                bind_vao(entry->vao);
+            } else if (c.meshKind == 1) {
+                Lp = fast ? &ensure_prog3d(s_program3dFast, s_locs3dFast)
+                          : &ensure_prog3d(s_program3d, s_locs3d);
+                bind_vao(entry->vao);
+            } else {
+                Lp = fast ? &ensure_prog3d(s_program3dFast, s_locs3dFast)
+                          : &ensure_prog3d(s_program3d, s_locs3d);
+                freshBuf = fresh_vbo3(dynVerts, c.count);
             }
             bind_tex(c.tex);
             set_wrap(c.tex, GL_REPEAT);     // model textures tile
@@ -4111,6 +4287,34 @@ void init(int width, int height, const char* title) {
             }
         }
         get_locs(s_programSkin, s_locsSkin, true);
+        // The proven-opaque variants (Beta 2): same vertex shaders, the
+        // no-discard classic fragment shader.  A link failure leaves the
+        // program 0 and the lever off for that path -- the old program
+        // draws everything, exactly as before.
+        const auto make_fast = [&get_locs](const char* vsSrc, bool skin, FsLocs& L) {
+            GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+            GLuint fs = compile(GL_FRAGMENT_SHADER, kFragmentShader3dFast);
+            GLuint prog = glCreateProgram();
+            glAttachShader(prog, vs);
+            glAttachShader(prog, fs);
+            glLinkProgram(prog);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            GLint ok = 0;
+            glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+            if (!ok) {
+                char log[512];
+                glGetProgramInfoLog(prog, sizeof log, nullptr, log);
+                fprintf(stderr, "[GS] fast %s program link error: %s\n",
+                        skin ? "skin" : "3d", log);
+                glDeleteProgram(prog);
+                return (GLuint)0;
+            }
+            get_locs(prog, L, skin);
+            return prog;
+        };
+        s_program3dFast = make_fast(kVertexShader3d, false, s_locs3dFast);
+        s_programSkinFast = make_fast(kVertexShaderSkin, true, s_locsSkinFast);
         glGenBuffers(1, &s_boneUbo);
         glBindBuffer(GL_UNIFORM_BUFFER, s_boneUbo);
         glBufferData(GL_UNIFORM_BUFFER, 56 * 16 * sizeof(float), nullptr, GL_STREAM_DRAW);
@@ -4506,6 +4710,7 @@ void stats_tick() {
            "mapcat op=%.0f/%.0fk cut=%.0f/%.0fk bl=%.0f/%.0fk mip=%d/%zu "
            "2dbrk t=%.0f p=%.0f z=%.0f o=%.0f inst=%.0f->%.0f "
            "mapmerge=%d->%d fx=%.0f->%.0f "
+           "blendOff=%.0f/%.0f blendOffV=%.0f/%.0fk fogBlock=%.0f "
            "ft p50=%.1f p95=%.1f max=%.1f miss=%ld gpuP95=%.1f "
            "gpuPlay=%.1f gpuBlit=%.1f sw tex=%.0f prog=%.0f "
            "realloc=%ld/%.1fms\n",
@@ -4530,6 +4735,9 @@ void stats_tick() {
            s_stats.instQuads / f, s_stats.instDraws / f,
            s_mapMergeBefore, s_mapMergeAfter,
            s_stats.fxCmds / f, s_stats.fxDraws / f,
+           s_stats.blendOffDraws / f, s_stats.opaqueCatDraws / f,
+           s_stats.blendOffVerts / f / 1024.0, s_stats.opaqueCatVerts / f / 1024.0,
+           s_stats.fogBlockDraws / f,
            ftP50, ftP95, ftMax, s_stats.missedDeadline, gpuP95,
            s_stats.gpuPhaseSamples ? s_stats.gpuPlayMs / s_stats.gpuPhaseSamples : -1.0,
            s_stats.gpuPhaseSamples ? s_stats.gpuBlitMs / s_stats.gpuPhaseSamples : -1.0,
@@ -4765,20 +4973,27 @@ u32 create_texture(const u8* rgba, int width, int height) {
         else
             s_texSize.erase(tex);
     }
-    bool clear = false, opaque = false, between = false;
-    for (size_t i = 3; rgba && i < (size_t)width * height * 4 && !between; i += 4) {
-        clear |= rgba[i] == 0;
-        opaque |= rgba[i] == 255;
-        between |= rgba[i] != 0 && rgba[i] != 255;
-    }
-    if (clear && opaque && !between)
+    // One alpha scan at upload classifies the texture for both the
+    // cut-out two-pass and the Beta 2 proven-opaque lever.  Textures
+    // are never mutated after this (only mipmaps are generated from
+    // them, and a constant alpha stays constant), so the class holds
+    // for the texture's whole life.
+    const hal::gs::alpha::TexClass cls = hal::gs::alpha::classify_texture_alpha(
+        rgba, (width > 0 && height > 0) ? (size_t)width * (size_t)height : 0);
+    if (cls.cutout)
         s_cutout.insert(tex);
+    if (cls.fullyOpaque)
+        s_texOpaque.insert(tex);
     return tex;
 }
 
 void set_cutout(u32 tex, bool on) {
-    if (on) s_cutout.insert(tex);
-    else s_cutout.erase(tex);
+    if (on) {
+        s_cutout.insert(tex);
+        s_texOpaque.erase(tex);   // a cut-out is by definition not opaque
+    } else {
+        s_cutout.erase(tex);
+    }
 }
 
 u32 create_texture_compressed(Compressed format, const Level* levels, int count) {
@@ -4897,6 +5112,7 @@ void destroy_texture(u32 tex) {
         return;
     }
     s_cutout.erase(tex);
+    s_texOpaque.erase(tex);
     s_texWrap.erase(tex);
     s_texSize.erase(tex);
     s_mipTex.erase(tex);
@@ -5207,6 +5423,14 @@ void end_3d() {
 int frame_count()   { return s_frame;  }
 double recent_gpu_ms() { return s_gpuEmaMs; }
 int recent_draws() { return s_recentDraws; }
+void set_blend_off(bool on) {
+    // Live A/B for the proven-opaque lever; takes effect at the next
+    // played picture.  WOTS2_NO_BLENDOFF still wins over this.
+    if (on != s_blendOffOn)
+        printf("[GS] proven-opaque blend-off %s\n", on ? "on" : "off (A/B)");
+    s_blendOffOn = on;
+    fflush(stdout);
+}
 void set_mipmap(bool on) {
     if (on == s_mipmapOn)
         return;

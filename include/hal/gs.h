@@ -260,6 +260,14 @@ struct FramePerf {
 };
 FramePerf frame_perf();
 void set_frame_begin_hook(void (*hook)());
+// Proven-opaque blend/discard lever (Beta 2): Mesh draws whose texture
+// alpha is all 255 and vertex alpha all >= 1 (proven at upload, see
+// hal/alpha_opaque.h) are drawn with blending disabled through a
+// no-discard classic program -- same picture, early-z/HSR can engage.
+// On by default; this is the live A/B kill switch (the Android glue
+// wires settings debug_no_blendoff to it).  WOTS2_NO_BLENDOFF also
+// disables it and wins over this setter.
+void set_blend_off(bool on);
 // Mipmaps for textures drawn in 3D, generated lazily on first 3D use
 // (0.5, Android): 2D/HUD textures never get them, so they stay sharp.
 void set_mipmap(bool on);
