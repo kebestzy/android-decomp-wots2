@@ -566,7 +566,7 @@ struct TexBudget {
 };
 TexBudget s_texBudget;
 constexpr size_t kTexSmallPixels = 16384;
-constexpr size_t kTexBudgetBytes = 2u << 20;
+constexpr size_t kTexBudgetBytes = 1536u << 10;  // Beta 6: 2MB->1.5MB
 
 double tex_now_ms() {
     using namespace std::chrono;
@@ -579,7 +579,7 @@ bool tex_budget_enabled() {
 double tex_budget_ms() {
     static const double ms = [] {
         const char* e = getenv("WOTS2_TEX_BUDGET_MS");
-        const double v = e ? atof(e) : 6.0;
+        const double v = e ? atof(e) : 4.0;  // Beta 6: 6ms->4ms
         return v < 1.0 ? 1.0 : v > 33.0 ? 33.0 : v;
     }();
     return ms;

@@ -163,8 +163,8 @@ void sheet_cache_touch(const std::string& key) {
     it->second.lru = std::prev(g_sheetLru.end());
 }
 void sheet_cache_evict() {
-    constexpr size_t kMaxIdle = 16;
-    constexpr size_t kMaxBytes = 32u << 20;
+    constexpr size_t kMaxIdle = 24;  // Beta 6: 16->24
+    constexpr size_t kMaxBytes = 56u << 20;  // Beta 6: 32->56MB (GameUI sheet was evicted+redecoded)
     for (;;) {
         size_t idle = 0, idleBytes = 0;
         for (const auto& kv : g_sheetCache)

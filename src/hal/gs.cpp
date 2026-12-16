@@ -977,6 +977,7 @@ struct Stats {
     long mipGen = 0, mipDef = 0;
     double logicMaxMs = 0, pumpMs = 0, pumpMaxMs = 0, deadMs = 0, deadMaxMs = 0;
     long deadTex = 0;
+    long flashGuard = 0;  // Beta 6: empty transition frames held black
 };
 static Stats s_stats;
 // Per-map perf summary (0.7, Claude report #6 suggestion 3): every
@@ -3248,8 +3249,33 @@ static void play(const Frame& f, const Frame* before, float t) {
     {
         static const int mipBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1 << 30) : 24;
         s_mipBudget = mipBudget;
-        s_mipTexelBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1L << 40) : (2L << 20);
+        s_mipTexelBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1L << 40) : (1L << 20);  // Beta 6: 2M->1M texel
         s_mipGenThisPlay = 0;
+    }
+    // Beta 6 fade hitam: a cutscene/map transition can present a frame
+    // where the scene is not drawn yet (no Mesh, only a handful of 2D)
+    // but the recorded clear colour is the map's bright sky/fog colour
+    // -- one bright flash before the fade/cutscene covers it.  Hold
+    // such near-empty frames black instead: loading text/HUD 2D still
+    // draws over black, a real scene (any Mesh, or a full 2D screen)
+    // is untouched, and the game's own fade wipe is unchanged.
+    // Kill switch: WOTS2_NO_FLASH_GUARD.
+    bool flashGuard = false;
+    {
+        static const bool noGuard = getenv("WOTS2_NO_FLASH_GUARD") != nullptr;
+        if (!noGuard) {
+            int mesh = 0, draw2d = 0;
+            float lum = 0;
+            for (const Cmd& c : f.cmds) {
+                if (c.op == Op::Mesh) mesh++;
+                else if (c.op == Op::Draw2D) draw2d++;
+                else if (c.op == Op::FrameBegin || c.op == Op::Clear)
+                    lum = 0.2126f * c.f[0] + 0.7152f * c.f[1] + 0.0722f * c.f[2];
+            }
+            flashGuard = mesh == 0 && draw2d < 64 && lum > 0.35f;
+            if (flashGuard)
+                s_stats.flashGuard++;
+        }
     }
     s_playEyeSet = f.world.set;
     if (f.world.set) {
@@ -3374,7 +3400,8 @@ static void play(const Frame& f, const Frame* before, float t) {
         }
         switch (c.op) {
         case Op::FrameBegin:
-            glClearColor(c.f[0], c.f[1], c.f[2], c.f[3]);
+            if (flashGuard) glClearColor(0.f, 0.f, 0.f, 1.f);
+            else glClearColor(c.f[0], c.f[1], c.f[2], c.f[3]);
             set_depth_mask(true);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             if (s_writeDist && !s_inTarget) {
@@ -3385,7 +3412,8 @@ static void play(const Frame& f, const Frame* before, float t) {
             }
             break;
         case Op::Clear:
-            glClearColor(c.f[0], c.f[1], c.f[2], c.f[3]);
+            if (flashGuard) glClearColor(0.f, 0.f, 0.f, 1.f);
+            else glClearColor(c.f[0], c.f[1], c.f[2], c.f[3]);
             glClear(GL_COLOR_BUFFER_BIT);
             break;
         case Op::Blend:
@@ -5144,7 +5172,7 @@ void stats_tick() {
            "realloc=%ld/%.1fms texNew=%ld/%.0fKB texMs=%.1f texDef=%ld "
            "arc=%ld/%.0fKB/%.1fms arcHit=%ld pres=%ldq/%ldb "
            "boOvl=%.0f boCut=%.0f boDef=%.0f mipGen=%ld mipDef=%ld "
-           "ph logicMax=%.1f pump=%.1f/%.1f dead=%ld/%.1f/%.1f\n",
+           "ph logicMax=%.1f pump=%.1f/%.1f dead=%ld/%.1f/%.1f flash=%ld\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -5183,7 +5211,7 @@ void stats_tick() {
            s_stats.boOvl / f, s_stats.boCut / f, s_stats.boDef / f,
            s_stats.mipGen, s_stats.mipDef,
            s_stats.logicMaxMs, s_stats.pumpMs, s_stats.pumpMaxMs,
-           s_stats.deadTex, s_stats.deadMs, s_stats.deadMaxMs);
+           s_stats.deadTex, s_stats.deadMs, s_stats.deadMaxMs, s_stats.flashGuard);
     fflush(stdout);
     // Beta 3 stall alert: one line per window whose worst frame interval
     // exceeded 200 ms, naming the map and the window's logic/play/gpu

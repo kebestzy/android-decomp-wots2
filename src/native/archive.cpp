@@ -158,8 +158,8 @@ bool read(const std::string& path, std::vector<u8>& out) {
     static std::unordered_map<std::string, Cached> cache;
     static std::list<std::string> lru;   // oldest first
     static size_t cacheBytes = 0;
-    constexpr size_t kCacheMaxBytes = 48u << 20;
-    constexpr size_t kCacheMaxEntry = 8u << 20;
+    constexpr size_t kCacheMaxBytes = 80u << 20;  // Beta 6: 48->80MB
+    constexpr size_t kCacheMaxEntry = 12u << 20;  // Beta 6: 8->12MB
     if (cacheOn) {
         auto it = cache.find(full);
         if (it != cache.end()) {
