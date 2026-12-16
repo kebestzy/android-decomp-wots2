@@ -25,11 +25,18 @@ void hle_carry_sword(const void* sword);
 #include "native/editor_hooks.h"
 #include "native/sprites.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" void Accessories_Refresh();      // src/game/accessories.cpp
@@ -55,10 +62,76 @@ struct ModelSet {
     sprites::Sheet shared;
     bool loaded = false, hasHead = false, hasShared = false;
     int users = 0;
+    int id = -1;
     int type = 0;                   // the body file's: 1 = one skinned model
     std::vector<u8> bones;          // the body file's bone table (0xA0 bytes each)
+    size_t bytes = 0;               // estimated CPU + GL size, taken when it goes idle
 };
 std::map<int, ModelSet*> g_models;
+// Beta 3: a set whose users drop to 0 is kept idle (its sheet GL textures
+// stay resident, generation untouched) instead of being deleted, so coming
+// back to a map does not reload + re-decode every NPC in it.  Idle sets are
+// LRU-evicted past a count cap and an estimated-byte budget (the byte rule
+// never takes the cache below the floor, so one map's cast always fits).
+// WOTS2_NO_MODEL_CACHE restores the old delete-at-zero behaviour.
+std::list<int> g_idleModels;        // ids with users == 0, oldest first
+constexpr size_t kModelCacheMaxIdle = 40;
+constexpr size_t kModelCacheMaxBytes = 64u << 20;
+constexpr size_t kModelCacheByteFloor = 8;
+bool model_cache_enabled() {
+    static const bool on = getenv("WOTS2_NO_MODEL_CACHE") == nullptr;
+    return on;
+}
+bool parallel_load_enabled() {
+    static const bool on = getenv("WOTS2_NO_PARALLEL_LOAD") == nullptr;
+    return on;
+}
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+// Rough resident size: decoded CPU data plus the GL textures actually made
+// (RGBA, with a third again for mipmaps).  Only used to bound the cache.
+size_t sheet_bytes(const sprites::Sheet& sheet) {
+    size_t bytes = sheet.rects.size() * sizeof(sprites::Rect);
+    for (const sprites::Texture& t : sheet.textures) {
+        bytes += sizeof(t) + t.indices.size() + t.direct.size() + t.clutRaw.size();
+        bytes += t.glTextures.size() * (size_t)t.width * (size_t)t.height * 4 * 4 / 3;
+    }
+    return bytes;
+}
+size_t model_bytes(const model::Model& m) {
+    size_t bytes = m.bones.size() * sizeof(model::Bone) + sheet_bytes(m.ownTextures);
+    for (const model::Strip& s : m.strips)
+        bytes += sizeof(s) + s.verts.size() * sizeof(model::Vertex);
+    for (const model::Model::Batch& b : m.fixedBatches)
+        bytes += sizeof(b) + b.verts.size() * sizeof(hal::gs::Vtx3);
+    return bytes;
+}
+size_t set_bytes(const ModelSet& set) {
+    return model_bytes(set.body) + model_bytes(set.head) + sheet_bytes(set.shared) + set.bones.size();
+}
+void destroy_set(ModelSet* set) {
+    set->body.release();
+    set->head.release();
+    set->shared.release();
+    g_models.erase(set->id);
+    delete set;
+}
+void evict_idle_models() {
+    while (!g_idleModels.empty()) {
+        size_t idleBytes = 0;
+        for (int idleId : g_idleModels)
+            idleBytes += g_models[idleId]->bytes;
+        if (g_idleModels.size() <= kModelCacheMaxIdle &&
+            (g_idleModels.size() <= kModelCacheByteFloor || idleBytes <= kModelCacheMaxBytes))
+            return;
+        const int evictId = g_idleModels.front();
+        g_idleModels.pop_front();
+        ModelSet* set = g_models[evictId];
+        printf("[load] evict chara id=%d bytes=%zu idle=%zu\n", evictId, set->bytes, g_idleModels.size());
+        destroy_set(set);           // releases the GL textures (main thread)
+    }
+}
 
 struct NativeChara {
     ModelSet* models = nullptr;
@@ -67,57 +140,147 @@ struct NativeChara {
 std::map<u32, NativeChara> g_native;        // by the guest address of the Chara
 
 ModelSet* acquire_models(int id) {
+    const auto t0 = std::chrono::steady_clock::now();
     auto it = g_models.find(id);
     if (it != g_models.end()) {
-        it->second->users++;
-        return it->second;
+        ModelSet* set = it->second;
+        const bool idle = set->users == 0;
+        if (idle)
+            g_idleModels.remove(id);
+        set->users++;
+        if (idle)                   // proof in the log that no reload happened
+            printf("[load] chara id=%d ms=%.1f cache=hit idle=%zu\n", id, ms_since(t0), g_idleModels.size());
+        return set;
     }
     auto* set = new ModelSet;
     set->users = 1;
+    set->id = id;
     g_models[id] = set;
     // File names come from the game's own character list (decompiled).
+    // Resolved and copied on this thread, before any worker starts.
+    struct Job {
+        std::string path;
+        bool want = false, read = false, ok = false;
+        std::vector<u8> file;
+    };
+    Job bodyJob, headJob, pimJob;
     CharaResources* res = CharaResources_Get();
     CharaResources_Load(res, 0);
-    if (const CharaInfo* info = CharaResources_Find(res, id)) {
-        const char* body = CharaResources_GetBodyPath(res, id, 1);
-        const char* head = CharaResources_GetHeadPath(res, id, 1);
-        const char* pim = CharaResources_GetTexturePath(res, id);
-        std::vector<u8> file;
-        if (body && archive::read(body, file)) {
-            set->loaded = set->body.load(file);
-            if (file.size() > 0x20) {
-                const u8* data = file.data() + 0x10;
-                set->type = file[4];
-                s16 count;
-                u32 at;
-                memcpy(&count, data + 2, 2);
-                memcpy(&at, data + (set->type == 1 ? 8 : 0xC), 4);
-                if (count > 0 && 0x10 + (size_t)at + (size_t)count * 0xA0 <= file.size())
-                    set->bones.assign(data + at, data + at + (size_t)count * 0xA0);
-            }
+    const CharaInfo* info = CharaResources_Find(res, id);
+    if (info) {
+        if (const char* body = CharaResources_GetBodyPath(res, id, 1)) {
+            bodyJob.path = body;
+            bodyJob.want = true;
         }
-        if (head && archive::read(head, file))
-            set->hasHead = set->head.load(file);
-        if (pim && archive::read(pim, file))
-            set->hasShared = set->shared.load(file);
-        printf("[chara] %d %s\n", info->id, guest::ptr<const char>(info->name));
+        if (const char* head = CharaResources_GetHeadPath(res, id, 1)) {
+            headJob.path = head;
+            headJob.want = true;
+        }
+        if (const char* pim = CharaResources_GetTexturePath(res, id)) {
+            pimJob.path = pim;
+            pimJob.want = true;
+        }
     }
+    // Body / head / shared sheet are read + decoded in parallel (Beta 3).
+    // Verified GL-free: Model::load and Sheet::load only parse and decode on
+    // the CPU; GL textures are made lazily by Sheet::texture_for at draw
+    // time.  Sheet::load does call release() first, but these sheets are
+    // fresh (no GL textures yet), so that destroys nothing.  The one shared
+    // hazard is archive::read: it seeks and reads one shared FILE* with no
+    // lock of its own, so reads are serialised here and only the decode
+    // (the expensive part) overlaps.
+    std::mutex archiveMutex;
+    const auto run = [&](Job& job, auto&& load) {
+        if (!job.want)
+            return;
+        try {
+            {
+                std::lock_guard<std::mutex> lock(archiveMutex);
+                job.read = archive::read(job.path, job.file);
+            }
+            if (job.read)
+                job.ok = load(job.file);
+        } catch (...) {
+            job.ok = false;
+        }
+    };
+    const auto bodyWork = [&] { run(bodyJob, [&](const std::vector<u8>& f) { return set->body.load(f); }); };
+    const auto headWork = [&] { run(headJob, [&](const std::vector<u8>& f) { return set->head.load(f); }); };
+    const auto pimWork = [&] { run(pimJob, [&](const std::vector<u8>& f) { return set->shared.load(f); }); };
+    const int wanted = (bodyJob.want ? 1 : 0) + (headJob.want ? 1 : 0) + (pimJob.want ? 1 : 0);
+    bool spawned = false;
+    if (parallel_load_enabled() && wanted > 1) {
+        std::thread threads[3];
+        try {
+            threads[0] = std::thread(bodyWork);
+            threads[1] = std::thread(headWork);
+            threads[2] = std::thread(pimWork);
+            spawned = true;
+        } catch (...) {
+            spawned = false;        // whatever did start is joined below;
+        }                           // the rest runs serially after
+        for (std::thread& t : threads)
+            if (t.joinable())
+                t.join();
+        if (!spawned) {             // a job a failed spawn never ran has
+            if (bodyJob.want && !bodyJob.read) bodyWork();   // read == false;
+            if (headJob.want && !headJob.read) headWork();   // one that ran and
+            if (pimJob.want && !pimJob.read) pimWork();      // failed also has
+        }                           // read == false and is retried once
+    } else {
+        bodyWork();
+        headWork();
+        pimWork();
+    }
+    // Model::load stamps perfId from a plain static counter, so the two
+    // parallel loads can in principle take the same id, which would collide
+    // in the HAL mesh caches keyed by it.  A lost increment cannot make a
+    // later load reuse an id (the counter still ends past both), so fixing
+    // the pair here is enough: renumber the head into a private range.
+    if (bodyJob.read && headJob.read && set->body.perfId == set->head.perfId) {
+        static std::atomic<int> nextRenumber{-1000000};
+        set->head.perfId = nextRenumber--;
+    }
+    set->loaded = bodyJob.ok;
+    set->hasHead = headJob.ok;
+    set->hasShared = pimJob.ok;
+    if (bodyJob.read && bodyJob.file.size() > 0x20) {
+        const std::vector<u8>& file = bodyJob.file;
+        const u8* data = file.data() + 0x10;
+        set->type = file[4];
+        s16 count;
+        u32 at;
+        memcpy(&count, data + 2, 2);
+        memcpy(&at, data + (set->type == 1 ? 8 : 0xC), 4);
+        if (count > 0 && 0x10 + (size_t)at + (size_t)count * 0xA0 <= file.size())
+            set->bones.assign(data + at, data + at + (size_t)count * 0xA0);
+    }
+    if (info)
+        printf("[chara] %d %s\n", info->id, guest::ptr<const char>(info->name));
     if (!set->loaded || set->bones.empty())
         fprintf(stderr, "[chara] character %d could not be loaded\n", id);
+    const double ms = ms_since(t0);
+    if (ms > 20.0)
+        printf("[load] chara id=%d ms=%.1f cache=miss idle=%zu\n", id, ms, g_idleModels.size());
     return set;
 }
 
 void release_models(NativeChara& n) {
     if (!n.models)
         return;
-    if (--n.models->users == 0) {
-        n.models->body.release();
-        n.models->head.release();
-        n.models->shared.release();
-        g_models.erase(n.modelId);
-        delete n.models;
-    }
+    ModelSet* set = n.models;
     n.models = nullptr;
+    if (--set->users > 0)
+        return;
+    // A set that failed to load is never cached: the next acquire retries,
+    // as it did before the cache.
+    if (!model_cache_enabled() || !set->loaded || set->bones.empty()) {
+        destroy_set(set);
+        return;
+    }
+    set->bytes = set_bytes(*set);
+    g_idleModels.push_back(set->id);
+    evict_idle_models();
 }
 
 void mat_mul(const float* a, const float* b, float* out) {      // out = a × b, row vectors

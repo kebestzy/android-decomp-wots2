@@ -793,6 +793,13 @@ static std::set<u32> s_cutout;
 // compressed (texture-pack) texture is never in here -- its alpha is
 // not scanned, so it keeps the old path.
 static std::set<u32> s_texOpaque;
+// Beta 3: placeholder textures awaiting their real pixels under the
+// sprite expansion budget (create_texture_placeholder).  Membership
+// blocks mip generation (a chain built from the 1x1 placeholder would
+// be stale after the fill) and is the liveness proof a queued fill
+// checks before uploading into the id.
+static std::set<u32> s_texPending;
+static void (*s_texPumpHook)() = nullptr;
 static bool s_overlayOn = false;
 static void check_live(u32 tex, const char* what) {
     static std::set<u32> told;
@@ -879,6 +886,12 @@ struct Stats {
     long texSwitch = 0, progSwitch = 0;
     double gpuPlayMs = 0, gpuBlitMs = 0; int gpuPhaseSamples = 0;
     long reallocs = 0; double reallocMs = 0, reallocMaxMs = 0;
+    // Beta 3: sprite texture expansions in the window (count, RGBA KB,
+    // CPU+upload ms) and how many the per-frame budget deferred.  This
+    // is what proves or clears texture expansion as the stall suspect
+    // (amakaze_chou ft max 1559 ms, logic-side, Beta 2 log).
+    long texNew = 0, texDeferred = 0;
+    double texKB = 0, texMs = 0;
 };
 static Stats s_stats;
 // Per-map perf summary (0.7, Claude report #6 suggestion 3): every
@@ -1371,8 +1384,8 @@ static void apply_aniso(u32 tex) {
 }
 static void maybe_mipmap(u32 tex) {
     if (!s_mipmapOn || tex == 0 || tex == s_white || tex == s_grabTex ||
-        tex == s_targetTex)
-        return;
+        tex == s_targetTex || s_texPending.count(tex))
+        return;   // Beta 3: no mip chain from a placeholder's pixels
     if (s_mipTex.count(tex)) {
         apply_aniso(tex);   // (level may have been turned on after the chain)
         return;
@@ -4713,7 +4726,7 @@ void stats_tick() {
            "blendOff=%.0f/%.0f blendOffV=%.0f/%.0fk fogBlock=%.0f "
            "ft p50=%.1f p95=%.1f max=%.1f miss=%ld gpuP95=%.1f "
            "gpuPlay=%.1f gpuBlit=%.1f sw tex=%.0f prog=%.0f "
-           "realloc=%ld/%.1fms\n",
+           "realloc=%ld/%.1fms texNew=%ld/%.0fKB texMs=%.1f texDef=%ld\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -4742,8 +4755,24 @@ void stats_tick() {
            s_stats.gpuPhaseSamples ? s_stats.gpuPlayMs / s_stats.gpuPhaseSamples : -1.0,
            s_stats.gpuPhaseSamples ? s_stats.gpuBlitMs / s_stats.gpuPhaseSamples : -1.0,
            s_stats.texSwitch / f, s_stats.progSwitch / f,
-           s_stats.reallocs, s_stats.reallocMaxMs);
+           s_stats.reallocs, s_stats.reallocMaxMs,
+           s_stats.texNew, s_stats.texKB, s_stats.texMs, s_stats.texDeferred);
     fflush(stdout);
+    // Beta 3 stall alert: one line per window whose worst frame interval
+    // exceeded 200 ms, naming the map and the window's logic/play/gpu
+    // averages plus the texture-expansion totals, so the next phone log
+    // attributes the stall instead of leaving it a suspect.  (miss= is
+    // the missed-deadline count, as in [stats].)
+    if (ftMax > 200.0) {
+        printf("[stall] map=%s ftMax=%.1f logic=%.1f play=%.1f gpu=%.1f "
+               "tex=%ld/%.0fKB/%.1fms texDef=%ld miss=%ld frames=%d\n",
+               s_mapName.empty() ? "-" : s_mapName.c_str(), ftMax,
+               s_stats.logicMs / f, s_stats.playMs / f,
+               s_stats.gpuSamples ? s_stats.gpuMs / s_stats.gpuSamples : -1.0,
+               s_stats.texNew, s_stats.texKB, s_stats.texMs,
+               s_stats.texDeferred, s_stats.missedDeadline, s_stats.frames);
+        fflush(stdout);
+    }
     // File the window under the current map + slow-window alert.
     {
         const double fps = s_stats.pictures * 1000.0 / elapsed;
@@ -4835,6 +4864,12 @@ void end_frame() {
         s_stats.logicMs += logicMsFrame;
     s_framePerf.logicMs = logicMsFrame;
     s_framePerf.cmds = (int)s_cur.cmds.size();
+    // Beta 3: fill deferred texture placeholders (budgeted in sprites)
+    // before play, so a texture deferred this frame can still land in
+    // the picture being presented; the work is charged to texMs, not
+    // to logic or play.
+    if (s_texPumpHook)
+        s_texPumpHook();
     size_frame();
     const int n = pictures_per_frame();
     double lastPlayMs = 0;
@@ -4957,12 +4992,27 @@ void set_alpha_ref(int ref) {
     push(Op::AlphaRef).i = ref;
 }
 
-u32 create_texture(const u8* rgba, int width, int height) {
-    GLuint tex = 0;
-    glGenTextures(1, &tex);
-    set_filter(tex);
+namespace {
+// Shared upload for create_texture / upload_texture: (re)define level 0
+// of a live texture id and refresh every per-texture record (size,
+// resident bytes, alpha class).  A mip chain, if one was generated, is
+// dropped back to LINEAR so stale levels are never sampled; the next
+// 3D draw regenerates it under the mip budget.
+void upload_level0(u32 tex, const u8* rgba, int width, int height,
+                   const hal::gs::alpha::TexClass& cls) {
+    // Bind unconditionally (like set_filter): post/lighting passes bind
+    // textures behind the s_stateTex cache, and the pump runs before
+    // play's state_reset, so bind_tex could skip a needed bind and the
+    // upload would land in whatever texture is actually bound.
+    glBindTexture(GL_TEXTURE_2D, tex);
+    s_stateTex = tex;
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    s_live.insert(tex);
+    if (s_mipTex.erase(tex))
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    if (auto it = s_texBytes.find(tex); it != s_texBytes.end()) {
+        s_texResident -= it->second;
+        s_texBytes.erase(it);
+    }
     if (width > 0 && height > 0) {
         const size_t bytes = (size_t)width * (size_t)height * 4;
         s_texBytes[tex] = bytes;
@@ -4972,19 +5022,73 @@ u32 create_texture(const u8* rgba, int width, int height) {
             s_texSize[tex] = {width, height};
         else
             s_texSize.erase(tex);
+    } else {
+        s_texSize.erase(tex);
     }
+    if (cls.cutout)
+        s_cutout.insert(tex);
+    else
+        s_cutout.erase(tex);
+    if (cls.fullyOpaque)
+        s_texOpaque.insert(tex);
+    else
+        s_texOpaque.erase(tex);
+}
+}  // namespace
+
+u32 create_texture(const u8* rgba, int width, int height, const alpha::TexClass& known) {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    set_filter(tex);
+    s_live.insert(tex);
+    upload_level0(tex, rgba, width, height, known);
+    return tex;
+}
+
+u32 create_texture(const u8* rgba, int width, int height) {
     // One alpha scan at upload classifies the texture for both the
     // cut-out two-pass and the Beta 2 proven-opaque lever.  Textures
     // are never mutated after this (only mipmaps are generated from
-    // them, and a constant alpha stays constant), so the class holds
-    // for the texture's whole life.
+    // them, and a constant alpha stays constant; the Beta 3 placeholder
+    // fill is the one exception, and it reclassifies), so the class
+    // holds for the texture's whole life.  Callers that already know
+    // the class use the overload above and skip this scan.
     const hal::gs::alpha::TexClass cls = hal::gs::alpha::classify_texture_alpha(
         rgba, (width > 0 && height > 0) ? (size_t)width * (size_t)height : 0);
-    if (cls.cutout)
-        s_cutout.insert(tex);
-    if (cls.fullyOpaque)
-        s_texOpaque.insert(tex);
+    return create_texture(rgba, width, height, cls);
+}
+
+u32 create_texture_placeholder() {
+    // 1x1 transparent: sampled anywhere it is invisible (alpha 0 is
+    // discarded in 3D and blends to nothing in 2D), and UVs are
+    // normalised / scaled by the caller's tex_w/tex_h, so the real
+    // size only matters once upload_texture fills this same id.
+    static const u8 clear[4] = {0, 0, 0, 0};
+    const u32 tex = create_texture(clear, 1, 1, alpha::TexClass{});
+    s_texPending.insert(tex);
     return tex;
+}
+
+bool texture_pending(u32 tex) { return s_texPending.count(tex) != 0; }
+
+void upload_texture(u32 tex, const u8* rgba, int width, int height,
+                    const alpha::TexClass& known) {
+    if (!s_live.count(tex))
+        return;   // given back while queued: never upload into a dead id
+    s_texPending.erase(tex);
+    upload_level0(tex, rgba, width, height, known);
+}
+
+void set_tex_pump_hook(void (*hook)()) { s_texPumpHook = hook; }
+
+void note_tex_expansion(size_t bytes, double ms, bool deferred) {
+    if (deferred) {
+        s_stats.texDeferred++;
+        return;
+    }
+    s_stats.texNew++;
+    s_stats.texKB += (double)bytes / 1024.0;
+    s_stats.texMs += ms;
 }
 
 void set_cutout(u32 tex, bool on) {
@@ -5113,6 +5217,7 @@ void destroy_texture(u32 tex) {
     }
     s_cutout.erase(tex);
     s_texOpaque.erase(tex);
+    s_texPending.erase(tex);   // Beta 3: a queued fill must drop this id
     s_texWrap.erase(tex);
     s_texSize.erase(tex);
     s_mipTex.erase(tex);

@@ -20,7 +20,7 @@ belum terkonfirmasi di perangkat. Anggap build ini untuk pengujian.
 
 1. Ambil APK terbaru dari halaman
    [Releases](https://github.com/kebestzy/android-decomp-wots2/releases) fork ini
-   (saat ini **Beta 2**, ditandai *pre-release*).
+   (saat ini **Beta 3**, ditandai *pre-release*).
 2. Install APK-nya (arm64-v8a, Android 7.0/API 24 ke atas). Build berikutnya
    bisa di-install menimpa; save, setting, dan backup tidak hilang.
 3. Buka app, pilih file ISO game **milikmu sendiri** lewat pemilih file.
@@ -42,6 +42,9 @@ Kamu harus menyediakan salinan game yang sah milikmu sendiri.
   (layar transisi hari), batching partikel efek, blend-off untuk geometri
   opaque yang terbukti alpha penuh (early-z), pinning thread game ke
   cluster big-core, statistik performa `[stats]`/`[perf]` di log.
+- **Anti-stall loading (Beta 3)**: cache model/map persisten antar kunjungan,
+  decode karakter paralel, budget ekspansi tekstur per frame — transisi
+  district padat NPC tidak lagi menumpuk semua loading di satu frame.
 - **Touch control ala AetherSX2/PPSSPP**: layout DualShock, tombol aksi
   lingkaran berikon △ ○ ✕ □, D-Pad salib, analog ring + knob, bahu pill,
   editor posisi/ukuran/visibilitas per tombol dengan preset, haptic,

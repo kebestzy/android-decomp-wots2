@@ -196,10 +196,11 @@ struct Settings {
     bool lighting = false;  // modern lighting off by default on SD680
     int volume = 50;
     bool drs = false;     // dynamic resolution: opt-in since 0.5 (fixed is sharper)
-    bool drsIndicator = true;  // Beta 2: chip saat DRS berubah (default nyala di beta)
+    bool drsIndicator = true;  // Beta 3: chip saat DRS berubah (default nyala di beta)
     bool mipmap = true;   // mipmaps for 3D textures (0.5)
     bool debugNoCull = false;  // fase 1 A/B kill-switch dari settings
     bool debugNoBlendOff = false;  // Beta 2 A/B: matikan lever blend-off opaque terbukti
+    bool debugNoTexBudget = false; // Beta 3 A/B: matikan budget ekspansi tekstur
     int debugMapTile = 0;      // 0 = default (32), else 16/32/64
     int rumblePad = 1;         // 0 mati, 1 gamepad, 2 HP
 };
@@ -294,6 +295,7 @@ Settings read_settings_file(const std::string& filesDir) {
         else if (!strcmp(key, "mipmap")) s.mipmap = atoi(val) != 0;
         else if (!strcmp(key, "debug_no_cull")) s.debugNoCull = atoi(val) != 0;
         else if (!strcmp(key, "debug_no_blendoff")) s.debugNoBlendOff = atoi(val) != 0;
+        else if (!strcmp(key, "debug_no_texbudget")) s.debugNoTexBudget = atoi(val) != 0;
         else if (!strcmp(key, "debug_map_tile")) s.debugMapTile = atoi(val);
         else if (!strcmp(key, "rumble_pad")) s.rumblePad = atoi(val);
     }
@@ -446,7 +448,7 @@ extern "C" void wots2_android_report_work(double workMs) {
 
 namespace {
 
-// Dynamic resolution cepat (Beta 2, rancangan §3): state machine murni di
+// Dynamic resolution cepat (Beta 3, rancangan §3): state machine murni di
 // drs_logic.h (host-tested), keputusan+apply di awal end_frame lewat hook
 // gs — bukan lagi di pad poll tengah recording.  Tangga halus keputusan
 // user 1.0/1.10/1.15/1.25/1.5/1.75/2.0, floor 1.0, ceiling pilihan user,
@@ -592,7 +594,7 @@ void pin_game_thread_once() {
 }
 
 // Pad poll hook: only core pinning now.  Settings + DRS moved to the
-// end_frame-begin hook (Beta 2) so GL work never lands mid-recording.
+// end_frame-begin hook (Beta 3) so GL work never lands mid-recording.
 void frame_hook() {
     pin_game_thread_once();
 }
@@ -755,7 +757,7 @@ extern "C" int SDL_main(int argc, char* argv[]) {
     time_t t = time(nullptr);
     char when[64] = {};
     strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", localtime(&t));
-    printf("\n===== WOTS2 Android Beta 2 start %s =====\n", when);
+    printf("\n===== WOTS2 Android Beta 3 start %s =====\n", when);
     printf("[android] data=%s files=%s\n", dataDir.c_str(), g_filesDir.c_str());
     // Guest-region reservation diagnostics from library load (see above):
     // which guest addresses were free/occupied, and by what.
@@ -786,6 +788,10 @@ extern "C" int SDL_main(int argc, char* argv[]) {
     if (g_settings.debugNoCull) {
         setenv("WOTS2_NO_CULL", "1", 1);
         printf("[android] debug A/B: WOTS2_NO_CULL=1\n");
+    }
+    if (g_settings.debugNoTexBudget) {
+        setenv("WOTS2_NO_TEX_BUDGET", "1", 1);
+        printf("[android] debug A/B: WOTS2_NO_TEX_BUDGET=1\n");
     }
     if (g_settings.debugMapTile > 0) {
         char tile[16];

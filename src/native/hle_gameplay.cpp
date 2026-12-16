@@ -38,14 +38,17 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <array>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -104,6 +107,7 @@ struct NativeMap {
     // (Sky_Draw 0x179500; the class is 0x179470–0x179A40).
     model::Model sky;
     bool  hasSky = false;
+    std::string skyPath;
     float skyScale = 1.0f;
     float skyAngle = 0.0f;      // degrees, 0–180…
     bool  skyTurned = false;    // …and then the other half of the circle
@@ -111,6 +115,7 @@ struct NativeMap {
     // open (moats, rivers).  Water_Draw 0x158210; the class is 0x158210–0x158D00.
     sprites::Sheet water;       // Common/map/etc/wateranime.pim: thirty frames
     bool  hasWater = false;
+    std::string waterPath;
     float waterHeight = -0.5f;
     int   waterFrame = 0;
     float waterScroll = 0.0f;
@@ -169,6 +174,111 @@ NativeMap* native_of(MapLoader* loader) {
     return it == g_maps.end() ? nullptr : it->second;
 }
 
+// Beta 3: map models are kept in a small LRU cache keyed by path, so
+// revisiting a map does not reload + re-decode it (the amakaze_chou stall).
+// The cached entry carries the model with its fixed batches and GL textures
+// still resident, plus the ground-light grid built from it.  Only the map
+// model is cached: the sky and water are merely not reloaded when the same
+// path is opened again on the same loader (their scale/height are set
+// separately and survive either way).  Caps are conservative — resident
+// texture memory is already large on the phone — and eviction releases the
+// GL textures on this (main) thread.  WOTS2_NO_MAP_CACHE restores the old
+// release-on-replace behaviour.
+struct CachedMap {
+    std::string path;
+    int index = -1;
+    model::Model model;
+    bool groundBuilt = false;
+    float groundX0 = 0, groundZ0 = 0;
+    int groundW = 0, groundH = 0;
+    std::vector<std::array<NativeMap::Floor, 3>> ground;
+    std::vector<u8> groundCount;
+    size_t bytes = 0;               // estimated CPU + GL size
+};
+std::list<CachedMap> g_mapCache;    // idle maps, oldest first
+constexpr size_t kMapCacheMaxIdle = 3;
+constexpr size_t kMapCacheMaxBytes = 96u << 20;
+bool map_cache_enabled() {
+    static const bool on = getenv("WOTS2_NO_MAP_CACHE") == nullptr;
+    return on;
+}
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+// Rough resident size (decoded CPU data + GL textures actually made, RGBA
+// with a third again for mipmaps); only used to bound the cache.
+size_t sheet_bytes(const sprites::Sheet& sheet) {
+    size_t bytes = sheet.rects.size() * sizeof(sprites::Rect);
+    for (const sprites::Texture& t : sheet.textures) {
+        bytes += sizeof(t) + t.indices.size() + t.direct.size() + t.clutRaw.size();
+        bytes += t.glTextures.size() * (size_t)t.width * (size_t)t.height * 4 * 4 / 3;
+    }
+    return bytes;
+}
+size_t cached_map_bytes(const CachedMap& c) {
+    size_t bytes = c.model.bones.size() * sizeof(model::Bone) + sheet_bytes(c.model.ownTextures) +
+                   c.ground.size() * sizeof(c.ground[0]) + c.groundCount.size();
+    for (const model::Strip& s : c.model.strips)
+        bytes += sizeof(s) + s.verts.size() * sizeof(model::Vertex);
+    for (const model::Model::Batch& b : c.model.fixedBatches)
+        bytes += sizeof(b) + b.verts.size() * sizeof(hal::gs::Vtx3);
+    return bytes;
+}
+// A map is drawn with no shared sheet, so a non-null fixedSheet can only be
+// the model's own textures; after a move it must name the new address or
+// the fixed batches (and their still-live GL texture ids) would be rebuilt.
+void fix_fixed_sheet(model::Model& m) {
+    if (m.fixedSheet != nullptr)
+        m.fixedSheet = &m.ownTextures;
+}
+void evict_map_cache() {
+    while (!g_mapCache.empty()) {
+        size_t idleBytes = 0;
+        for (const CachedMap& c : g_mapCache)
+            idleBytes += c.bytes;
+        // The byte rule keeps at least the most recent map: one revisit hit
+        // is the whole point, however big that map is.
+        if (g_mapCache.size() <= kMapCacheMaxIdle &&
+            (g_mapCache.size() <= 1 || idleBytes <= kMapCacheMaxBytes))
+            return;
+        CachedMap& c = g_mapCache.front();
+        printf("[load] evict map path=%s bytes=%zu idle=%zu\n", c.path.c_str(), c.bytes,
+               g_mapCache.size() - 1);
+        c.model.release();          // GL textures back (main thread)
+        g_mapCache.pop_front();
+    }
+}
+// Move a loader's current map model into the cache (no-op if none loaded).
+void stash_map(NativeMap* m) {
+    if (!m->loaded || m->modelPath.empty())
+        return;
+    for (auto it = g_mapCache.begin(); it != g_mapCache.end(); ++it)
+        if (it->path == m->modelPath) {     // never two entries for one path
+            it->model.release();
+            g_mapCache.erase(it);
+            break;
+        }
+    CachedMap& c = g_mapCache.emplace_back();
+    c.path = m->modelPath;
+    c.index = m->index;
+    c.model = std::move(m->model);
+    fix_fixed_sheet(c.model);
+    c.groundBuilt = m->groundBuilt;
+    c.groundX0 = m->groundX0;
+    c.groundZ0 = m->groundZ0;
+    c.groundW = m->groundW;
+    c.groundH = m->groundH;
+    c.ground = std::move(m->ground);
+    c.groundCount = std::move(m->groundCount);
+    c.bytes = cached_map_bytes(c);
+    m->model = model::Model();
+    m->loaded = false;
+    m->groundBuilt = false;
+    m->ground.clear();
+    m->groundCount.clear();
+    evict_map_cache();
+}
+
 }  // namespace
 
 extern "C" {
@@ -194,7 +304,9 @@ MapLoader* MapLoader_Dtor(MapLoader* self, s16 flag) {
     if (NativeMap* m = native_of(self)) {
         if (g_currentMap == m)
             g_currentMap = nullptr;
-        m->model.release();
+        if (map_cache_enabled())
+            stash_map(m);           // a recreated loader may reopen this map
+        m->model.release();         // (fresh/empty after a stash)
         m->sky.release();
         m->water.release();
         delete m;
@@ -213,30 +325,96 @@ int MapLoader_Open(MapLoader* self, const char* path, int kind) {
     NativeMap* m = native_of(self);
     if (m == nullptr || path == nullptr || path[0] == 0)
         return 0;
+    // [load] timing for the stall audit: logged when an open is slow, and on
+    // every cache hit (near-zero ms is the proof no reload happened).
+    const auto t0 = std::chrono::steady_clock::now();
+    const char* kindName = kind == 0 ? "sky" : kind == 1 ? "water" : kind == 3 ? "collision" : "model";
+    bool cacheHit = false;
+    const auto finish = [&](int rc) {
+        const double ms = ms_since(t0);
+        if (ms > 20.0 || (cacheHit && rc != 0))
+            printf("[load] map kind=%s path=%s ms=%.1f cache=%s idle=%zu\n", kindName, path, ms,
+                   cacheHit ? "hit" : kind == 3 ? "none" : "miss", g_mapCache.size());
+        return rc;
+    };
     std::vector<u8> file;
-    if (!archive::read(path, file))
-        return 0;
     switch (kind) {
     case 0:                                         // the sky: a model of its own
+        if (map_cache_enabled() && m->hasSky && m->skyPath == path) {
+            cacheHit = true;
+            return finish(1);
+        }
+        if (!archive::read(path, file))
+            return finish(0);
         m->sky.release();
+        m->sky = model::Model();
         m->hasSky = m->sky.load(file);
+        m->skyPath = m->hasSky ? path : "";
         if (m->hasSky)
             printf("[world] sky: %s (scale %.2f, %zu bones)\n", path, m->skyScale, m->sky.bones.size());
         break;
     case 1:                                         // the water: thirty frames of a texture
+        if (map_cache_enabled() && m->hasWater && m->waterPath == path) {
+            cacheHit = true;
+            return finish(1);
+        }
+        if (!archive::read(path, file))
+            return finish(0);
         m->water.release();
         m->hasWater = m->water.load(file) && !m->water.textures.empty();
+        m->waterPath = m->hasWater ? path : "";
         if (m->hasWater)
             printf("[world] water: %s (%zu frames) at %.2f\n", path, m->water.textures.size(), m->waterHeight);
         break;
     case 2:
-    case 6:                                         // the model
-        m->model.release();
+    case 6: {                                       // the model
+        if (map_cache_enabled() && m->loaded && m->modelPath == path) {
+            cacheHit = true;
+            hal::gs::set_map_name(path);
+            return finish(1);
+        }
+        if (map_cache_enabled()) {
+            for (auto it = g_mapCache.begin(); it != g_mapCache.end(); ++it) {
+                if (it->path != path)
+                    continue;
+                // Take the entry out before stashing the current map:
+                // stashing may evict, and must not evict the map being
+                // restored.
+                CachedMap held = std::move(*it);
+                g_mapCache.erase(it);
+                stash_map(m);
+                m->model.release(); // (fresh/empty after a stash)
+                m->model = std::move(held.model);
+                fix_fixed_sheet(m->model);
+                m->loaded = true;
+                m->modelPath = held.path;
+                m->index = held.index;
+                m->groundBuilt = held.groundBuilt;
+                m->groundX0 = held.groundX0;
+                m->groundZ0 = held.groundZ0;
+                m->groundW = held.groundW;
+                m->groundH = held.groundH;
+                m->ground = std::move(held.ground);
+                m->groundCount = std::move(held.groundCount);
+                cacheHit = true;
+                printf("[world] map %d: %s\n", m->index, path);
+                hal::gs::set_map_name(path);
+                return finish(1);
+            }
+        }
+        if (!archive::read(path, file))
+            return finish(0);       // the current map is left untouched
+        if (map_cache_enabled())
+            stash_map(m);
+        m->model.release();         // (fresh/empty after a stash)
         m->model = model::Model();
         m->loaded = m->model.load(file);
         if (!m->loaded) {
             fprintf(stderr, "[world] map %s could not be loaded\n", path);
-            return 0;
+            m->groundBuilt = false;
+            m->ground.clear();
+            m->groundCount.clear();
+            return finish(0);
         }
         m->modelPath = path;
         m->index = map_of_model(path);
@@ -246,7 +424,10 @@ int MapLoader_Open(MapLoader* self, const char* path, int kind) {
         printf("[world] map %d: %s\n", m->index, path);
         hal::gs::set_map_name(path);
         break;
+    }
     case 3: {                                       // the collision file, read by the decompiled code
+        if (!archive::read(path, file))
+            return finish(0);
         if (self->collisionFile != 0)
             guest::free(guest::ptr(self->collisionFile));
         void* copy = guest::alloc((u32)file.size());
@@ -258,7 +439,7 @@ int MapLoader_Open(MapLoader* self, const char* path, int kind) {
     default:
         return 0;
     }
-    return 1;
+    return finish(1);
 }
 int MapLoader_Finish(MapLoader* self, int, int kind) {
     if (kind == 3)

@@ -1,6 +1,7 @@
 #pragma once
 #include <vector>
 #include "ps2_types.h"
+#include "hal/alpha_opaque.h"   // alpha::TexClass (proven alpha class)
 
 // GS (Graphics Synthesizer) → OpenGL abstraction.
 //
@@ -35,6 +36,31 @@ void set_z(u32 z);
 void set_alpha_ref(int ref);   // pixels with alpha below ref/128 are discarded
 
 u32  create_texture(const u8* rgba, int width, int height);
+// The same, with the alpha class already proven by the caller (Beta 3:
+// sprites derives it from palette + used indices, so the full alpha
+// scan in create_texture is skipped).  `known` must describe exactly
+// the pixels passed: fullyOpaque = every alpha 255, cutout = some 0,
+// some 255, none between (hal/alpha_opaque.h).  A wrong class changes
+// blend/discard behaviour, so only pass what is proven.
+u32  create_texture(const u8* rgba, int width, int height, const alpha::TexClass& known);
+// Beta 3 texture-expansion budget: a 1x1 transparent placeholder whose
+// GL id is final -- batches may cache it, and upload_texture() later
+// fills the same id with the real pixels (no batch invalidation).
+// Until filled it classifies as neither opaque nor cut-out and gets
+// no mipmaps.  texture_pending() goes false on fill and on
+// destroy_texture(), so a queued fill can tell a dead id from a live
+// one (ids are only recycled after the end-of-frame deletion, by
+// which time the pump has dropped the entry).
+u32  create_texture_placeholder();
+bool texture_pending(u32 tex);
+void upload_texture(u32 tex, const u8* rgba, int width, int height,
+                    const alpha::TexClass& known);
+// Called once per end_frame(), after logic timing, before play: the
+// sprite layer fills deferred placeholders here, inside its budget.
+void set_tex_pump_hook(void (*hook)());
+// [stats] accounting for one sprite texture expansion (CPU expand +
+// bleed + upload), or one deferral under the budget.
+void note_tex_expansion(size_t bytes, double ms, bool deferred);
 // A block-compressed texture (texture packs: DDS files), its mipmaps from
 // the largest down.
 enum class Compressed { DXT1, DXT3, DXT5 };

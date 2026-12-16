@@ -232,6 +232,10 @@ public final class SettingsDialog {
                 "A/B Beta 2: kembalikan blend+discard untuk semua draw opaque.",
                 s.debugNoBlendOff);
         diag.addView(debugNoBlendOff.view);
+        Ui.SwitchRow debugNoTexBudget = Ui.switchRow(activity, "Matikan budget tekstur (debug)",
+                "A/B Beta 3: ekspansi tekstur besar langsung semua, tanpa antrean anti-stall.",
+                s.debugNoTexBudget);
+        diag.addView(debugNoTexBudget.view);
         root.addView(diag);
 
         ScrollView scroll = new ScrollView(activity);
@@ -265,6 +269,7 @@ public final class SettingsDialog {
                     s.debugNoCull = debugNoCull.isChecked();
                     s.debugMapTile = MAP_TILE_VALUES[mapTile.getSelectedItemPosition()];
                     s.debugNoBlendOff = debugNoBlendOff.isChecked();
+                    s.debugNoTexBudget = debugNoTexBudget.isChecked();
                     s.save();
                     s.applyLive();
                     if (listener != null) listener.onSettingsChanged();
