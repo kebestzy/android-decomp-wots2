@@ -598,12 +598,41 @@ void main() {
 }
 )";
 
+// DrawDepth-only fragment shader (Beta 5): a world effect always draws
+// through the classic branch of kFragmentShader3d with uKind == 0,
+// uCutout == 0 and fog off (state_3d(identity) + overlay(true) in
+// play()), so this is that branch verbatim with the three constants
+// folded -- same texture fetch, same discard against the same
+// uAlphaRef (0.02), same clamp, same oDist.  What it drops is the
+// lighting/weather branch tree and its uniforms/samplers, whose
+// register pressure every overdrawn blood puff and additive trail
+// fragment was paying for.  0 if linking failed: play() then uses
+// s_program3d exactly as before.  Kill switch: WOTS2_NO_FXSHADER.
+static const char* kFragmentShaderFx = R"(#version 330 core
+in vec2 vUv;
+in vec4 vColor;
+in float vDepth;
+in vec3 vWorld;
+uniform sampler2D uTex;
+uniform float uAlphaRef;
+layout(location = 0) out vec4 oColor;
+layout(location = 1) out vec4 oDist;
+void main() {
+    vec4 c = texture(uTex, vUv) * vColor;
+    if (c.a < uAlphaRef) discard;
+    oColor = clamp(c, 0.0, 1.0);
+    oDist = vec4(vDepth, vDepth, vDepth, 1.0);
+}
+)";
+
 // 3D program: positions through a matrix.
 static GLuint s_program3d = 0, s_vao3d = 0, s_vbo3d = 0, s_depth = 0;
 static GLuint s_programSkin = 0, s_boneUbo = 0;
 // Proven-opaque variants (same vertex shaders, kFragmentShader3dFast);
 // 0 if linking failed, which disables the lever.
 static GLuint s_program3dFast = 0, s_programSkinFast = 0;
+// DrawDepth variant (kVertexShader3d + kFragmentShaderFx); 0 = fallback.
+static GLuint s_programFx = 0;
 // Uniform locations of the two programs that share the 3D fragment shader
 // (plain and skinned); view/lighting uniforms are uploaded lazily to
 // whichever of them a view actually draws with.
@@ -621,7 +650,7 @@ struct FsLocs {
     float alphaRefSet = -1.0f; // last uAlphaRef uploaded
     bool viewDirty = true, lightDirty = true;
 };
-static FsLocs s_locs3d, s_locsSkin, s_locs3dFast, s_locsSkinFast;
+static FsLocs s_locs3d, s_locsSkin, s_locs3dFast, s_locsSkinFast, s_locsFx;
 static float  s_fog[4] = {0, 0, 0, 0}, s_fogColor[3] = {0, 0, 0};
 struct Vertex3 { float x, y, z, u, v, r, g, b, a; };
 
@@ -899,7 +928,15 @@ struct Stats {
     long draws2d = 0, glDraws2d = 0;   // recorded 2D cmds vs GL draws issued
     long break2d[4] = {};              // why a 2D run ended: tex, prim, z-presence, other op/state
     long instQuads = 0, instDraws = 0; // 0.6-claude: quads sent instanced vs instanced GL draws
-    long fxCmds = 0, fxDraws = 0;     // 0.8: recorded DrawDepth (world-effect) cmds vs GL draws
+    long fxCmds = 0, fxDraws = 0;     // 0.8: recorded DrawDepth (world-effect) cmds vs GL draws issued
+    // Beta 5: why an fx run ended (the first cmd that could not join it):
+    // texture, blend change, alphaRef change, other op/residual, lines
+    // mismatch.  A run ended by the end of the list counts nothing, as
+    // 2dbrk.  fxSkip = expanded primitives (triangles/line segments)
+    // provably invisible and not drawn (exact-zero alpha, exact
+    // degenerate triangle, bbox wholly offscreen).
+    long fxBreak[5] = {};
+    long fxSkip = 0;
     // Map draws by fragment-cost category (0.5, the Kakinuma gate anomaly):
     // 0 opaque, 1 cut-out (alpha discard + blended fringe, verts counted
     // twice for the two passes), 2 blended overlay (deferred group).
@@ -1033,8 +1070,10 @@ static void state_reset() {
     s_stateBias = -999;
     s_locs3d.cutoutSet = s_locsSkin.cutoutSet = -1;
     s_locs3dFast.cutoutSet = s_locsSkinFast.cutoutSet = -1;
+    s_locsFx.cutoutSet = -1;
     s_locs3d.alphaRefSet = s_locsSkin.alphaRefSet = -1.0f;
     s_locs3dFast.alphaRefSet = s_locsSkinFast.alphaRefSet = -1.0f;
+    s_locsFx.alphaRefSet = -1.0f;
 }
 static void use_program(GLuint prog) {
     if (s_stateProg != prog) {
@@ -2398,6 +2437,7 @@ static void lighting_begin(const Frame& f, const Frame* before, float t) {
     s_litU.lights = n;
     s_locs3d.lightDirty = s_locsSkin.lightDirty = true;
     s_locs3dFast.lightDirty = s_locsSkinFast.lightDirty = true;
+    s_locsFx.lightDirty = true;   // (no lighting uniforms: uploads land on -1)
 }
 
 // The world is drawn: occlusion, glow and grade, through a copy.
@@ -3000,6 +3040,7 @@ static void state_3d(const float* mvp, float xscale, int kind = 0) {
     s_alphaRef3dVal = 0.5f;
     s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
     s_locs3dFast.viewDirty = s_locsSkinFast.viewDirty = true;
+    s_locsFx.viewDirty = true;
     set_depth_test(true);
     glDepthFunc(GL_LEQUAL);
     set_depth_mask(true);
@@ -3242,6 +3283,12 @@ static void play(const Frame& f, const Frame* before, float t) {
     struct Deferred { const Cmd* c; int bias, blend; float mvp[16]; float xscale; float fog[4], fogColor[3]; };
     int curBlend = -1;
     int curAlphaRef = (int)lroundf(s_alphaRef * 128.0f);
+    // Beta 5: GL is still in the DrawDepth configuration (identity view,
+    // fog off, overlay on, fx program current or one use_program away)
+    // from the previous fx run, so the next one skips the
+    // state_2d()/state_3d() round trip between runs.  Set only when the
+    // next non-state op is another DrawDepth; see Op::DrawDepth.
+    bool fxStateLive = false;
     std::vector<Deferred> deferred;
     int curBias = 0;
     const auto flush = [&]() {
@@ -3320,8 +3367,11 @@ static void play(const Frame& f, const Frame* before, float t) {
     };
     for (size_t ci = 0; ci < f.cmds.size(); ci++) {
         const Cmd& c = f.cmds[ci];
-        if ((c.op == Op::Draw2D || c.op == Op::DrawDepth || c.op == Op::Post) && !s_inTarget)
+        if ((c.op == Op::Draw2D || c.op == Op::DrawDepth || c.op == Op::Post) && !s_inTarget) {
+            if (!deferred.empty())
+                fxStateLive = false;   // the flush ends in state_2d()
             flush();
+        }
         switch (c.op) {
         case Op::FrameBegin:
             glClearColor(c.f[0], c.f[1], c.f[2], c.f[3]);
@@ -3583,8 +3633,45 @@ static void play(const Frame& f, const Frame* before, float t) {
             // path is neither Mesh nor 2D), so minified flame sprites stop
             // thrashing the texture cache.  Kill switches:
             // WOTS2_NO_FXBATCH, WOTS2_NO_FXMIP.
+            //
+            // Beta 5 (the hit/kill burst: fx=47, gpu 43.3 ms at 2.0x, fx
+            // merge ratio only ~2.7 in combat):
+            //  - fxbrk counters name what ends each run (t/b/a/o/l), so
+            //    the next log says whether texture, blend, alphaRef,
+            //    another op or lines is the splitter worth attacking.
+            //  - No state_2d() between fx runs: when the next non-state
+            //    op is another DrawDepth the identity view / fog-off /
+            //    overlay / fx program stay live across the intervening
+            //    Blend/AlphaRef/Fog/Bias/Overlay ops (each still executes
+            //    exactly as recorded; fx_setup re-applies overlay(true)
+            //    and ensure_prog3d switches the program back after an
+            //    AlphaRef op).  Kept only while polygon-offset bias is
+            //    0: state_2d() used to zero it after every run, so a
+            //    nonzero bias must still be zeroed there, while a Bias
+            //    op between runs sets it for the next run either way.
+            //    Kill switch: WOTS2_NO_FXSTATE.
+            //  - Provably invisible primitives are not gathered/drawn
+            //    (fxSkip): every vertex alpha exactly 0 (interpolated
+            //    alpha is 0, the 0.02 discard already dropped every
+            //    fragment, and all three blend modes are the identity
+            //    at src alpha 0), an exactly degenerate triangle
+            //    (cross == 0 in clip space: no fragments), or a bbox
+            //    wholly outside the clip volume (2 logical pixels of
+            //    margin in x/y; z strict).  Lines get no degenerate
+            //    test: a zero-length line may rasterize a point.
+            //    Non-finite coordinates are never skipped on geometry.
+            //    Kill switch: WOTS2_NO_FXSKIP.
+            //  - The fx fragment shader (kFragmentShaderFx) is the
+            //    classic branch with kind/cutout/fog folded off.
+            // A fresh VBO per run stays: a persistent/ring buffer means
+            // orphan-per-draw or glBufferSubData appends into a buffer
+            // with GPU reads pending, both proven catastrophic on this
+            // Adreno in the November arc (see the perf-paths note).
             static const bool noFxBatch = getenv("WOTS2_NO_FXBATCH") != nullptr;
             static const bool noFxMip = getenv("WOTS2_NO_FXMIP") != nullptr;
+            static const bool noFxSkip = getenv("WOTS2_NO_FXSKIP") != nullptr;
+            static const bool noFxState = getenv("WOTS2_NO_FXSTATE") != nullptr;
+            static const bool noFxShader = getenv("WOTS2_NO_FXSHADER") != nullptr;
             const auto fx_lines = [](const Cmd& d) {
                 return (hal::gs::Prim)d.prim == hal::gs::Prim::Lines;
             };
@@ -3593,20 +3680,73 @@ static void play(const Frame& f, const Frame* before, float t) {
                     return d.count;
                 return d.count >= 3 ? (d.count - 2) * 3 : 0;   // strip/fan
             };
+            // Skip predicates on verts3() output: x/y already clip space
+            // (w = 1 under the identity view; the shader's y flip keeps
+            // the bounds symmetric), z the recorded depth, a the lerped
+            // vertex alpha.
+            const float fxMarginX = 4.0f / s_lw;                 // 2 logical px
+            const float fxMarginY = 4.0f / (float)s_height;
+            const auto fx_bbox_out = [&](float minX, float maxX, float minY,
+                                         float maxY, float minZ, float maxZ) {
+                return maxX < -1.0f - fxMarginX || minX > 1.0f + fxMarginX ||
+                       maxY < -1.0f - fxMarginY || minY > 1.0f + fxMarginY ||
+                       maxZ < -1.0f || minZ > 1.0f;
+            };
+            const auto fx_finite = [](const Vertex3& p) {
+                return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+            };
+            const auto fx_tri_skip = [&](const Vertex3& p, const Vertex3& q,
+                                         const Vertex3& r) {
+                if (noFxSkip)
+                    return false;
+                if (p.a == 0.0f && q.a == 0.0f && r.a == 0.0f)
+                    return true;
+                if (!fx_finite(p) || !fx_finite(q) || !fx_finite(r))
+                    return false;
+                if (fx_bbox_out(fminf(p.x, fminf(q.x, r.x)), fmaxf(p.x, fmaxf(q.x, r.x)),
+                                fminf(p.y, fminf(q.y, r.y)), fmaxf(p.y, fmaxf(q.y, r.y)),
+                                fminf(p.z, fminf(q.z, r.z)), fmaxf(p.z, fmaxf(q.z, r.z))))
+                    return true;
+                const float cross = (q.x - p.x) * (r.y - p.y) -
+                                    (q.y - p.y) * (r.x - p.x);
+                return cross == 0.0f;
+            };
+            const auto fx_seg_skip = [&](const Vertex3& p, const Vertex3& q) {
+                if (noFxSkip)
+                    return false;
+                if (p.a == 0.0f && q.a == 0.0f)
+                    return true;
+                if (!fx_finite(p) || !fx_finite(q))
+                    return false;
+                return fx_bbox_out(fminf(p.x, q.x), fmaxf(p.x, q.x),
+                                   fminf(p.y, q.y), fmaxf(p.y, q.y),
+                                   fminf(p.z, q.z), fmaxf(p.z, q.z));
+            };
             size_t fxEnd = ci + 1;
             int fxCmds = 1, fxVerts = c.count, fxExpanded = fx_expanded(c);
             if (!noFxBatch && c.count > 0 && fxExpanded > 0) {
                 for (size_t j = ci + 1; j < f.cmds.size(); j++) {
                     const Cmd& b = f.cmds[j];
-                    if (b.op == Op::Blend && curBlend >= 0 && b.i == curBlend)
-                        continue;                    // re-sets current state
-                    if (b.op == Op::AlphaRef && b.i == curAlphaRef)
-                        continue;
-                    if (b.op != Op::DrawDepth || b.tex != c.tex ||
-                        fx_lines(b) != fx_lines(c) || b.count <= 0 ||
-                        fx_expanded(b) <= 0 ||
-                        fxExpanded + fx_expanded(b) > 262144)
+                    if (b.op == Op::Blend) {
+                        if (curBlend >= 0 && b.i == curBlend)
+                            continue;                // re-sets current state
+                        s_stats.fxBreak[1]++;
                         break;
+                    }
+                    if (b.op == Op::AlphaRef) {
+                        if (b.i == curAlphaRef)
+                            continue;
+                        s_stats.fxBreak[2]++;
+                        break;
+                    }
+                    if (b.op != Op::DrawDepth) { s_stats.fxBreak[3]++; break; }
+                    if (b.tex != c.tex) { s_stats.fxBreak[0]++; break; }
+                    if (fx_lines(b) != fx_lines(c)) { s_stats.fxBreak[4]++; break; }
+                    if (b.count <= 0 || fx_expanded(b) <= 0 ||
+                        fxExpanded + fx_expanded(b) > 262144) {
+                        s_stats.fxBreak[3]++;
+                        break;
+                    }
                     fxExpanded += fx_expanded(b);
                     fxVerts += b.count;
                     fxCmds++;
@@ -3615,30 +3755,111 @@ static void play(const Frame& f, const Frame* before, float t) {
             }
             s_stats.fxCmds += (long)fxCmds;
             s_playFx += fxCmds;
-            s_stats.fxDraws += 1;
-            if (fxCmds == 1) {
-                const Vertex3* v = verts3(f, c, before, t);
-                state_3d(kIdentity, 1.0f);
-                memcpy(s_viewFog, kNoFog, sizeof s_viewFog);
-                s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
-                s_locs3dFast.viewDirty = s_locsSkinFast.viewDirty = true;
+            // Enter (or stay in) the fx configuration.  On a kept state
+            // the view uniforms are already the identity/fog-off ones
+            // and viewDirty is false, so ensure_prog3d only switches
+            // the program back if an AlphaRef op took it; overlay(true)
+            // restores depth-mask-off/alphaRef 0.02 after an intervening
+            // Overlay op.  maybe_mipmap/bind/wrap run even for a fully
+            // skipped run, preserving their side effects for later draws
+            // of the same texture.
+            const bool reuseFx = fxStateLive && !noFxState;
+            const auto fx_setup = [&]() {
+                if (!reuseFx) {
+                    state_3d(kIdentity, 1.0f);
+                    memcpy(s_viewFog, kNoFog, sizeof s_viewFog);
+                    s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
+                    s_locs3dFast.viewDirty = s_locsSkinFast.viewDirty = true;
+                    s_locsFx.viewDirty = true;
+                }
                 overlay(true);
-                FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
+                FsLocs& L = (!noFxShader && s_programFx != 0)
+                    ? ensure_prog3d(s_programFx, s_locsFx)
+                    : ensure_prog3d(s_program3d, s_locs3d);
                 set_cutout(L, 0);
                 if (!noFxMip)
                     maybe_mipmap(c.tex);
                 bind_tex(c.tex);
                 set_wrap(c.tex, GL_CLAMP_TO_EDGE);
-                GLuint buf = fresh_vbo3(v, c.count);
-                glDrawArrays(gl_prim(c.prim), 0, c.count);
-                stats_draw((int)hal::gs::View::Other, c.count);
-                drop_fresh(buf);
-                state_2d();
+            };
+            // Leave the fx configuration live only if another DrawDepth
+            // follows the intervening state ops; anything else gets the
+            // old state_2d() before it, so no fx state leaks onwards.
+            const auto fx_finish = [&](size_t after) {
+                bool keep = false;
+                if (!noFxState && s_stateBias == 0) {
+                    for (size_t j = after; j < f.cmds.size(); j++) {
+                        const Op op = f.cmds[j].op;
+                        if (op == Op::Blend || op == Op::AlphaRef ||
+                            op == Op::Fog || op == Op::Bias || op == Op::Overlay)
+                            continue;
+                        keep = op == Op::DrawDepth;
+                        break;
+                    }
+                }
+                if (keep) {
+                    fxStateLive = true;
+                } else {
+                    fxStateLive = false;
+                    state_2d();
+                }
+            };
+            if (fxCmds == 1) {
+                const Vertex3* v = verts3(f, c, before, t);
+                // A lone cmd keeps its old draw byte for byte unless
+                // every expanded primitive is provably invisible.
+                int prims = 0;
+                bool allSkip = !noFxSkip && c.count > 0;
+                if (allSkip) {
+                    const hal::gs::Prim prim = (hal::gs::Prim)c.prim;
+                    if (prim == hal::gs::Prim::Lines) {
+                        for (int i = 0; i + 1 < c.count; i += 2) {
+                            prims++;
+                            if (!fx_seg_skip(v[i], v[i + 1]))
+                                allSkip = false;
+                        }
+                    } else if (prim == hal::gs::Prim::TriangleStrip) {
+                        for (int i = 0; i + 2 < c.count; i++) {
+                            prims++;
+                            const bool skip = (i % 2 == 0)
+                                ? fx_tri_skip(v[i], v[i + 1], v[i + 2])
+                                : fx_tri_skip(v[i + 1], v[i], v[i + 2]);
+                            if (!skip)
+                                allSkip = false;
+                        }
+                    } else if (prim == hal::gs::Prim::TriangleFan) {
+                        for (int i = 1; i + 1 < c.count; i++) {
+                            prims++;
+                            if (!fx_tri_skip(v[0], v[i], v[i + 1]))
+                                allSkip = false;
+                        }
+                    } else {   // Triangles
+                        for (int i = 0; i + 2 < c.count; i += 3) {
+                            prims++;
+                            if (!fx_tri_skip(v[i], v[i + 1], v[i + 2]))
+                                allSkip = false;
+                        }
+                    }
+                    if (prims == 0)
+                        allSkip = false;
+                }
+                fx_setup();
+                if (allSkip) {
+                    s_stats.fxSkip += (long)prims;
+                } else {
+                    GLuint buf = fresh_vbo3(v, c.count);
+                    glDrawArrays(gl_prim(c.prim), 0, c.count);
+                    s_stats.fxDraws += 1;
+                    stats_draw((int)hal::gs::View::Other, c.count);
+                    drop_fresh(buf);
+                }
+                fx_finish(ci + 1);
                 break;
             }
-            // Gather the run expanded to triangles (lines stay lines).
-            // verts3() applies each cmd's own screen->clip transform (and
-            // frame-tex/span UV fixups) into s_tmp3, so copy per cmd.
+            // Gather the run expanded to triangles (lines stay lines),
+            // dropping provably invisible primitives.  verts3() applies
+            // each cmd's own screen->clip transform (and frame-tex/span
+            // UV fixups) into s_tmp3, so copy per cmd.
             static std::vector<Vertex3> fxGathered;
             fxGathered.clear();
             fxGathered.reserve((size_t)fxExpanded);
@@ -3650,44 +3871,64 @@ static void play(const Frame& f, const Frame* before, float t) {
                 const hal::gs::Prim prim = (hal::gs::Prim)d.prim;
                 if (prim == hal::gs::Prim::TriangleStrip) {
                     for (int i = 0; i + 2 < d.count; i++) {
-                        if (i % 2 == 0) {
-                            fxGathered.push_back(v[i]);
-                            fxGathered.push_back(v[i + 1]);
-                            fxGathered.push_back(v[i + 2]);
-                        } else {
-                            fxGathered.push_back(v[i + 1]);
-                            fxGathered.push_back(v[i]);
-                            fxGathered.push_back(v[i + 2]);
+                        // GL strip winding alternates; keep it exact.
+                        const Vertex3& p = (i % 2 == 0) ? v[i] : v[i + 1];
+                        const Vertex3& q = (i % 2 == 0) ? v[i + 1] : v[i];
+                        if (fx_tri_skip(p, q, v[i + 2])) {
+                            s_stats.fxSkip++;
+                            continue;
                         }
+                        fxGathered.push_back(p);
+                        fxGathered.push_back(q);
+                        fxGathered.push_back(v[i + 2]);
                     }
                 } else if (prim == hal::gs::Prim::TriangleFan) {
                     for (int i = 1; i + 1 < d.count; i++) {
+                        if (fx_tri_skip(v[0], v[i], v[i + 1])) {
+                            s_stats.fxSkip++;
+                            continue;
+                        }
                         fxGathered.push_back(v[0]);
                         fxGathered.push_back(v[i]);
                         fxGathered.push_back(v[i + 1]);
                     }
-                } else {
-                    for (int i = 0; i < d.count; i++)
+                } else if (prim == hal::gs::Prim::Lines) {
+                    int i = 0;
+                    for (; i + 1 < d.count; i += 2) {
+                        if (fx_seg_skip(v[i], v[i + 1])) {
+                            s_stats.fxSkip++;
+                            continue;
+                        }
                         fxGathered.push_back(v[i]);
+                        fxGathered.push_back(v[i + 1]);
+                    }
+                    if (i < d.count)
+                        fxGathered.push_back(v[i]);   // trailing vertex: GL ignores it
+                } else {   // Triangles
+                    int i = 0;
+                    for (; i + 2 < d.count; i += 3) {
+                        if (fx_tri_skip(v[i], v[i + 1], v[i + 2])) {
+                            s_stats.fxSkip++;
+                            continue;
+                        }
+                        fxGathered.push_back(v[i]);
+                        fxGathered.push_back(v[i + 1]);
+                        fxGathered.push_back(v[i + 2]);
+                    }
+                    for (; i < d.count; i++)
+                        fxGathered.push_back(v[i]);   // remainder: GL ignores it
                 }
             }
-            state_3d(kIdentity, 1.0f);
-            memcpy(s_viewFog, kNoFog, sizeof s_viewFog);
-            s_locs3d.viewDirty = s_locsSkin.viewDirty = true;
-            s_locs3dFast.viewDirty = s_locsSkinFast.viewDirty = true;
-            overlay(true);
-            FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
-            set_cutout(L, 0);
-            if (!noFxMip)
-                maybe_mipmap(c.tex);
-            bind_tex(c.tex);
-            set_wrap(c.tex, GL_CLAMP_TO_EDGE);
-            GLuint buf = fresh_vbo3(fxGathered.data(), (int)fxGathered.size());
-            glDrawArrays(fx_lines(c) ? GL_LINES : GL_TRIANGLES, 0,
-                         (GLsizei)fxGathered.size());
-            stats_draw((int)hal::gs::View::Other, fxVerts);
-            drop_fresh(buf);
-            state_2d();
+            fx_setup();
+            if (!fxGathered.empty()) {
+                GLuint buf = fresh_vbo3(fxGathered.data(), (int)fxGathered.size());
+                glDrawArrays(fx_lines(c) ? GL_LINES : GL_TRIANGLES, 0,
+                             (GLsizei)fxGathered.size());
+                s_stats.fxDraws += 1;
+                stats_draw((int)hal::gs::View::Other, fxVerts);
+                drop_fresh(buf);
+            }
+            fx_finish(fxEnd);
             ci = fxEnd - 1;   // the for loop steps past the batch
             break;
         }
@@ -4442,9 +4683,10 @@ void init(int width, int height, const char* title) {
         // no-discard classic fragment shader.  A link failure leaves the
         // program 0 and the lever off for that path -- the old program
         // draws everything, exactly as before.
-        const auto make_fast = [&get_locs](const char* vsSrc, bool skin, FsLocs& L) {
+        const auto make_variant = [&get_locs](const char* vsSrc, const char* fsSrc,
+                                              bool skin, FsLocs& L, const char* what) {
             GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
-            GLuint fs = compile(GL_FRAGMENT_SHADER, kFragmentShader3dFast);
+            GLuint fs = compile(GL_FRAGMENT_SHADER, fsSrc);
             GLuint prog = glCreateProgram();
             glAttachShader(prog, vs);
             glAttachShader(prog, fs);
@@ -4456,16 +4698,21 @@ void init(int width, int height, const char* title) {
             if (!ok) {
                 char log[512];
                 glGetProgramInfoLog(prog, sizeof log, nullptr, log);
-                fprintf(stderr, "[GS] fast %s program link error: %s\n",
-                        skin ? "skin" : "3d", log);
+                fprintf(stderr, "[GS] %s program link error: %s\n", what, log);
                 glDeleteProgram(prog);
                 return (GLuint)0;
             }
             get_locs(prog, L, skin);
             return prog;
         };
-        s_program3dFast = make_fast(kVertexShader3d, false, s_locs3dFast);
-        s_programSkinFast = make_fast(kVertexShaderSkin, true, s_locsSkinFast);
+        s_program3dFast = make_variant(kVertexShader3d, kFragmentShader3dFast,
+                                       false, s_locs3dFast, "fast 3d");
+        s_programSkinFast = make_variant(kVertexShaderSkin, kFragmentShader3dFast,
+                                         true, s_locsSkinFast, "fast skin");
+        // Beta 5 DrawDepth program; a link failure leaves it 0 and
+        // play() falls back to s_program3d for effects.
+        s_programFx = make_variant(kVertexShader3d, kFragmentShaderFx,
+                                   false, s_locsFx, "fx");
         glGenBuffers(1, &s_boneUbo);
         glBindBuffer(GL_UNIFORM_BUFFER, s_boneUbo);
         glBufferData(GL_UNIFORM_BUFFER, 56 * 16 * sizeof(float), nullptr, GL_STREAM_DRAW);
@@ -4890,6 +5137,7 @@ void stats_tick() {
            "mapcat op=%.0f/%.0fk cut=%.0f/%.0fk bl=%.0f/%.0fk mip=%d/%zu "
            "2dbrk t=%.0f p=%.0f z=%.0f o=%.0f inst=%.0f->%.0f "
            "mapmerge=%d->%d fx=%.0f->%.0f "
+           "fxbrk t=%.0f b=%.0f a=%.0f o=%.0f l=%.0f fxSkip=%.0f "
            "blendOff=%.0f/%.0f blendOffV=%.0f/%.0fk fogBlock=%.0f "
            "ft p50=%.1f p95=%.1f max=%.1f miss=%ld gpuP95=%.1f "
            "gpuPlay=%.1f gpuBlit=%.1f sw tex=%.0f prog=%.0f "
@@ -4918,6 +5166,9 @@ void stats_tick() {
            s_stats.instQuads / f, s_stats.instDraws / f,
            s_mapMergeBefore, s_mapMergeAfter,
            s_stats.fxCmds / f, s_stats.fxDraws / f,
+           s_stats.fxBreak[0] / f, s_stats.fxBreak[1] / f,
+           s_stats.fxBreak[2] / f, s_stats.fxBreak[3] / f,
+           s_stats.fxBreak[4] / f, s_stats.fxSkip / f,
            s_stats.blendOffDraws / f, s_stats.opaqueCatDraws / f,
            s_stats.blendOffVerts / f / 1024.0, s_stats.opaqueCatVerts / f / 1024.0,
            s_stats.fogBlockDraws / f,

@@ -577,6 +577,17 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             mCurrentLocale = newConfig.locale;
             SDLActivity.onNativeLocaleChanged();
         }
+
+        // WOTS2 (Beta 5): accelerometer dimatikan (SDLSurface.enableSensor),
+        // jadi perubahan orientasi (mis. flip landscape 180 derajat,
+        // sensorLandscape) dilaporkan dari rotasi layar di sini — dulu
+        // hanya lewat onSensorChanged.  configChanges GameActivity sudah
+        // mencakup orientation, jadi callback ini pasti terpanggil.
+        int newOrientation = SDLActivity.getCurrentOrientation();
+        if (newOrientation != SDLActivity.mCurrentOrientation) {
+            SDLActivity.mCurrentOrientation = newOrientation;
+            SDLActivity.onNativeOrientationChanged(newOrientation);
+        }
     }
 
     @Override

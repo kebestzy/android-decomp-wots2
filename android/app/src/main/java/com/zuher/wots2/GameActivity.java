@@ -20,7 +20,7 @@ import android.widget.Toast;
 import org.libsdl.app.SDLActivity;
 
 import java.io.File;
-import java.util.Locale;
+import java.util.Arrays;
 
 /**
  * The game screen: SDLActivity (surface + native thread) with the touch
@@ -42,26 +42,40 @@ public final class GameActivity extends SDLActivity {
     private Button toggleVisButton;
     private Button undoButton;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    // Satu Runnable untuk rantai updateFps: dulu this::updateFps membuat
+    // objek baru tiap post dan onPause tidak membatalkannya, jadi rantai
+    // bisa berlipat tiap pause/resume.  Sekarang selalu removeCallbacks
+    // dulu sebelum post, dan dibatalkan di onPause/onDestroy.
+    private final Runnable fpsRunnable = this::updateFps;
     private int lastFrameCount;
     private long lastFpsTime;
     private boolean fpsRunning;
+    private final StringBuilder fpsBuilder = new StringBuilder(24);
+    private String lastFpsText = "";
 
     private InputManager inputManager;
     private boolean padConnected;
     private String padName = "";
     private boolean padStateKnown;
     private boolean manualShowOverride;  // long-press gear: paksa overlay tampil
+    // Cache daftar deviceId hasil scan terakhir.  Polling 500ms dulu
+    // selalu getDevice() (IPC) per perangkat + isRealGamepad penuh walau
+    // tidak ada yang berubah; sekarang scan penuh hanya bila daftar id
+    // berubah, listener memaksa, atau berkala (lihat updateFps).
+    private int[] cachedDeviceIds;
+    private int pollsSincePadScan;
 
     private final InputManager.InputDeviceListener padListener =
             new InputManager.InputDeviceListener() {
                 @Override public void onInputDeviceAdded(int deviceId) {
-                    refreshPadState(true);
+                    refreshPadState(true, true);
                 }
                 @Override public void onInputDeviceRemoved(int deviceId) {
-                    refreshPadState(true);
+                    refreshPadState(true, true);
                 }
                 @Override public void onInputDeviceChanged(int deviceId) {
-                    refreshPadState(true);
+                    // Id sama tapi sifat perangkat berubah: wajib scan penuh.
+                    refreshPadState(true, true);
                 }
             };
 
@@ -143,7 +157,7 @@ public final class GameActivity extends SDLActivity {
         inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         if (inputManager != null)
             inputManager.registerInputDeviceListener(padListener, handler);
-        refreshPadState(false);
+        refreshPadState(false, true);
     }
 
     private void buildEditBar() {
@@ -248,10 +262,24 @@ public final class GameActivity extends SDLActivity {
 
     // ---- Gamepad connect/disconnect + auto-hide overlay ----
 
-    private void refreshPadState(boolean toastOnChange) {
+    /**
+     * @param force scan penuh walau daftar deviceId tidak berubah
+     *              (listener perangkat, awal, resume, berkala).  Tanpa
+     *              force, daftar id yang sama = keadaan pad sama, jadi
+     *              cukup terapkan ulang visibilitas (pengaturan bisa
+     *              berubah) tanpa IPC getDevice per perangkat.
+     */
+    private void refreshPadState(boolean toastOnChange, boolean force) {
+        int[] ids = InputDevice.getDeviceIds();
+        if (!force && padStateKnown && Arrays.equals(ids, cachedDeviceIds)) {
+            applyPadVisibility();
+            return;
+        }
+        cachedDeviceIds = ids;
+        pollsSincePadScan = 0;
         boolean connected = false;
         String name = "";
-        for (int id : InputDevice.getDeviceIds()) {
+        for (int id : ids) {
             InputDevice dev = InputDevice.getDevice(id);
             // Auto-hide touch hanya untuk gamepad asli — saringan yang
             // sama dengan remap UI + native (pad_filter.h), jadi sensor
@@ -289,7 +317,7 @@ public final class GameActivity extends SDLActivity {
                 manualShowOverride = false;
                 overlay.refreshFromSettings();
                 fpsText.setVisibility(settings.fpsOverlay ? View.VISIBLE : View.GONE);
-                refreshPadState(false);
+                refreshPadState(false, false);
             }
             @Override public void onEditLayout() { setEditMode(true); }
             @Override public boolean onEditLayoutSupported() { return true; }
@@ -314,6 +342,7 @@ public final class GameActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        handler.removeCallbacks(fpsRunnable);
         if (inputManager != null)
             inputManager.unregisterInputDeviceListener(padListener);
         super.onDestroy();
@@ -334,6 +363,7 @@ public final class GameActivity extends SDLActivity {
     protected void onPause() {
         if (overlay != null) overlay.resetState();
         fpsRunning = false;
+        handler.removeCallbacks(fpsRunnable);
         super.onPause();
     }
 
@@ -347,14 +377,18 @@ public final class GameActivity extends SDLActivity {
         } catch (UnsatisfiedLinkError ignored) {
             lastFrameCount = 0;
         }
-        refreshPadState(true);
-        handler.postDelayed(this::updateFps, 500);
+        refreshPadState(true, true);
+        handler.removeCallbacks(fpsRunnable);
+        handler.postDelayed(fpsRunnable, 500);
     }
 
     private void updateFps() {
         if (!fpsRunning) return;
-        // Polling ringan gamepad (listener bisa melewatkan Bluetooth).
-        refreshPadState(true);
+        // Polling ringan gamepad (listener bisa melewatkan Bluetooth):
+        // biasanya hanya membandingkan daftar deviceId; scan penuh paksa
+        // tiap 10 poll (~5 dtk) sebagai jaring pengaman bila perangkat
+        // berganti sifat tanpa ganti id dan tanpa event listener.
+        refreshPadState(true, ++pollsSincePadScan >= 10);
         if (settings.fpsOverlay) {
             try {
                 int frames = NativeBridge.nativeFrameCount();
@@ -362,14 +396,30 @@ public final class GameActivity extends SDLActivity {
                 double dt = (now - lastFpsTime) / 1000.0;
                 if (dt > 0) {
                     double fps = (frames - lastFrameCount) / dt;
-                    fpsText.setText(String.format(Locale.US, "%.0f fps  frame %d", fps, frames));
+                    // Setara "%.0f fps  frame %d" tanpa String.format;
+                    // setText hanya bila teksnya benar-benar berubah.
+                    fpsBuilder.setLength(0);
+                    fpsBuilder.append(Math.round(fps))
+                            .append(" fps  frame ").append(frames);
+                    if (!builderEquals(fpsBuilder, lastFpsText)) {
+                        lastFpsText = fpsBuilder.toString();
+                        fpsText.setText(lastFpsText);
+                    }
                 }
                 lastFrameCount = frames;
                 lastFpsTime = now;
             } catch (UnsatisfiedLinkError ignored) {
             }
         }
-        handler.postDelayed(this::updateFps, 500);
+        handler.postDelayed(fpsRunnable, 500);
+    }
+
+    private static boolean builderEquals(StringBuilder sb, String s) {
+        if (sb.length() != s.length()) return false;
+        for (int i = 0; i < sb.length(); i++) {
+            if (sb.charAt(i) != s.charAt(i)) return false;
+        }
+        return true;
     }
 
     private int dp(int v) {

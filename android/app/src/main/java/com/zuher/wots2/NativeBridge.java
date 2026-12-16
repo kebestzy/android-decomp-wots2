@@ -13,6 +13,16 @@ public final class NativeBridge {
     private static Context appContext;
     private static boolean loaded;
 
+    // Dipakai ulang (Beta 5): dulu Handler + Vibrator lookup + Toast baru
+    // tiap panggilan dari thread game.
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static volatile Vibrator vibrator;
+    private static volatile boolean vibratorChecked;
+    private static volatile boolean hasVibrator;
+    // Hanya disentuh di main thread (lewat MAIN_HANDLER).
+    private static Toast drsToast;
+    private static final StringBuilder drsBuilder = new StringBuilder(24);
+
     private NativeBridge() {}
 
     public static synchronized void ensureLoaded() {
@@ -29,6 +39,11 @@ public final class NativeBridge {
 
     public static void setContext(Context ctx) {
         appContext = ctx.getApplicationContext();
+        // Konteks berganti: jangan pakai Vibrator/Toast dari konteks lama.
+        vibrator = null;
+        vibratorChecked = false;
+        hasVibrator = false;
+        MAIN_HANDLER.post(() -> drsToast = null);
     }
 
     public static native void nativeSetTouch(int mask, int lx, int ly, int rx, int ry);
@@ -44,17 +59,39 @@ public final class NativeBridge {
     public static void onDrsIndicator(float mult) {
         Context ctx = appContext;
         if (ctx == null) return;
-        new Handler(Looper.getMainLooper()).post(() ->
-                Toast.makeText(ctx, String.format(java.util.Locale.US,
-                        "Resolusi %.2fx (DRS)", mult), Toast.LENGTH_SHORT).show());
+        MAIN_HANDLER.post(() -> {
+            // Setara String.format("Resolusi %.2fx (DRS)", mult) untuk
+            // mult >= 0, tanpa Formatter.  Toast yang sama dipakai ulang:
+            // perubahan DRS beruntun memperbarui teks, bukan menumpuk toast.
+            int hundredths = Math.round(mult * 100f);
+            drsBuilder.setLength(0);
+            drsBuilder.append("Resolusi ").append(hundredths / 100).append('.');
+            int frac = hundredths % 100;
+            if (frac < 10) drsBuilder.append('0');
+            drsBuilder.append(frac).append("x (DRS)");
+            if (drsToast == null) {
+                drsToast = Toast.makeText(ctx, drsBuilder.toString(),
+                        Toast.LENGTH_SHORT);
+            } else {
+                drsToast.setText(drsBuilder.toString());
+                drsToast.setDuration(Toast.LENGTH_SHORT);
+            }
+            drsToast.show();
+        });
     }
 
     /** Called from native (game thread) when the game rumbles the pad. */
     public static void onRumble(boolean small, int big) {
-        Context ctx = appContext;
-        if (ctx == null) return;
-        Vibrator vib = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
-        if (vib == null || !vib.hasVibrator()) return;
+        Vibrator vib = vibrator;
+        if (!vibratorChecked) {
+            Context ctx = appContext;
+            if (ctx == null) return;
+            vib = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            hasVibrator = vib != null && vib.hasVibrator();
+            vibrator = vib;
+            vibratorChecked = true;
+        }
+        if (vib == null || !hasVibrator) return;
         if (!small && big <= 0) {
             vib.cancel();
             return;

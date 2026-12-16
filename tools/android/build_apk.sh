@@ -18,9 +18,9 @@ BT="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 APP="$ROOT/android/app/src/main"
 BUILD="$ROOT/build"
-OUT_APK="${1:-$BUILD/WOTS2-Android-Beta-4.apk}"
-VERSION_CODE=16
-VERSION_NAME="Beta 4"
+OUT_APK="${1:-$BUILD/WOTS2-Android-Beta-5.apk}"
+VERSION_CODE=17
+VERSION_NAME="Beta 5"
 
 mkdir -p "$BUILD/apk" "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/lib/arm64-v8a"
 

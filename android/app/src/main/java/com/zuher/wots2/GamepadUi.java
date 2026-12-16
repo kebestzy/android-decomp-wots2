@@ -99,15 +99,38 @@ public final class GamepadUi {
             "fpc", "sensor", "gyro", "mouse", "stylus", "keypad", "goodix",
     };
 
+    // Tanpa alokasi per panggilan (dulu toLowerCase + split regex):
+    // substring dicek case-insensitive via regionMatches, token = rentang
+    // maksimal [a-zA-Z0-9] — setara split("[^a-z0-9]+") pada nama ASCII
+    // perangkat input.  Dipanggil dari polling GameActivity, jadi harus
+    // bebas sampah GC.
     static boolean isNonGamepadName(String name) {
         if (name == null) return false;
-        String lower = name.toLowerCase(Locale.US);
-        for (String s : NAME_REJECT_SUBSTRINGS) {
-            if (lower.contains(s)) return true;
+        int len = name.length();
+        for (int i = 0; i < NAME_REJECT_SUBSTRINGS.length; i++) {
+            String s = NAME_REJECT_SUBSTRINGS[i];
+            int max = len - s.length();
+            for (int pos = 0; pos <= max; pos++) {
+                if (name.regionMatches(true, pos, s, 0, s.length())) return true;
+            }
         }
-        for (String token : lower.split("[^a-z0-9]+")) {
-            for (String t : NAME_REJECT_TOKENS) {
-                if (token.equals(t)) return true;
+        int start = -1;
+        for (int i = 0; i <= len; i++) {
+            char ch = i < len ? name.charAt(i) : 0;
+            boolean tokenChar = (ch >= 'a' && ch <= 'z')
+                    || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+            if (tokenChar) {
+                if (start < 0) start = i;
+            } else if (start >= 0) {
+                int tokenLen = i - start;
+                for (int j = 0; j < NAME_REJECT_TOKENS.length; j++) {
+                    String t = NAME_REJECT_TOKENS[j];
+                    if (t.length() == tokenLen
+                            && name.regionMatches(true, start, t, 0, tokenLen)) {
+                        return true;
+                    }
+                }
+                start = -1;
             }
         }
         return false;
@@ -132,7 +155,9 @@ public final class GamepadUi {
         boolean joystickSource = (sources & InputDevice.SOURCE_JOYSTICK)
                 == InputDevice.SOURCE_JOYSTICK;
         int axes = 0, hats = 0;
-        for (InputDevice.MotionRange r : d.getMotionRanges()) {
+        List<InputDevice.MotionRange> ranges = d.getMotionRanges();
+        for (int i = 0; i < ranges.size(); i++) {
+            InputDevice.MotionRange r = ranges.get(i);
             if ((r.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) == 0) continue;
             if (r.getAxis() == MotionEvent.AXIS_HAT_X
                     || r.getAxis() == MotionEvent.AXIS_HAT_Y) hats++;
@@ -142,27 +167,34 @@ public final class GamepadUi {
         // DPAD/kelas-joystick saja (fingerprint, remote) bukan pad.
         if (!gamepadSource && !joystickSource && axes < 2) return false;
         if (axes == 0 && hats == 0) {
-            int face = countKeys(d, KeyEvent.KEYCODE_BUTTON_A,
-                    KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_X,
-                    KeyEvent.KEYCODE_BUTTON_Y);
-            int dpad = countKeys(d, KeyEvent.KEYCODE_DPAD_UP,
-                    KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT,
-                    KeyEvent.KEYCODE_DPAD_RIGHT);
-            return face >= 2 && dpad >= 2;
+            return countKeys(d, FACE_KEYS) >= 2 && countKeys(d, DPAD_KEYS) >= 2;
         }
         // Axis tanpa tombol pad sama sekali = sensor gerak, kecuali
         // Android sendiri mengklasifikasikannya SOURCE_GAMEPAD.
-        if (!gamepadSource && countKeys(d, KeyEvent.KEYCODE_BUTTON_A,
-                KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_X,
-                KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_L1,
-                KeyEvent.KEYCODE_BUTTON_R1, KeyEvent.KEYCODE_BUTTON_START,
-                KeyEvent.KEYCODE_BUTTON_SELECT) == 0) {
+        if (!gamepadSource && countKeys(d, PAD_KEYS) == 0) {
             return false;
         }
         return true;
     }
 
-    private static int countKeys(InputDevice d, int... keycodes) {
+    // Array statis: countKeys varargs dulu mengalokasi int[] tiap panggilan.
+    // hasKeys() tidak mengubah array masukan, jadi aman dipakai ulang.
+    private static final int[] FACE_KEYS = {
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y,
+    };
+    private static final int[] DPAD_KEYS = {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+    };
+    private static final int[] PAD_KEYS = {
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y,
+            KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1,
+            KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_SELECT,
+    };
+
+    private static int countKeys(InputDevice d, int[] keycodes) {
         int n = 0;
         for (boolean has : d.hasKeys(keycodes)) {
             if (has) n++;

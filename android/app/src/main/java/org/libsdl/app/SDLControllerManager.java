@@ -92,12 +92,49 @@ public class SDLControllerManager
         mHapticHandler.stop(device_id);
     }
 
+    // Cache hasil isDeviceSDLJoystick per deviceId (Beta 5): fungsi ini
+    // dipanggil tiap key event dan tiap poll 3 detik, dan dulu selalu
+    // InputDevice.getDevice() (IPC).  Sumber perangkat tidak berubah
+    // selama id-nya hidup; cache dibersihkan pollInputDevices() bila
+    // daftar deviceId berubah (lihat noteDeviceIds), jadi id yang dipakai
+    // ulang perangkat lain paling lama basi sampai poll berikutnya —
+    // jendela yang sama dengan daftar joystick SDL sendiri.  Diakses dari
+    // UI thread (key event) dan thread SDL (poll), jadi disinkronkan.
+    private static final Object sJoystickCacheLock = new Object();
+    private static int[] sJoystickCacheIds = new int[0];
+    private static boolean[] sJoystickCacheVals = new boolean[0];
+    private static int[] sLastDeviceIds;
+
+    /** Dipanggil poll dengan daftar id terbaru; daftar berubah = cache basi. */
+    static void noteDeviceIds(int[] deviceIds) {
+        synchronized (sJoystickCacheLock) {
+            if (sLastDeviceIds != null
+                    && java.util.Arrays.equals(sLastDeviceIds, deviceIds)) {
+                return;
+            }
+            sLastDeviceIds = deviceIds.clone();
+            sJoystickCacheIds = new int[0];
+            sJoystickCacheVals = new boolean[0];
+        }
+    }
+
     // Check if a given device is considered a possible SDL joystick
     public static boolean isDeviceSDLJoystick(int deviceId) {
+        if (deviceId < 0) {
+            return false;
+        }
+        synchronized (sJoystickCacheLock) {
+            for (int i = 0; i < sJoystickCacheIds.length; i++) {
+                if (sJoystickCacheIds[i] == deviceId) {
+                    return sJoystickCacheVals[i];
+                }
+            }
+        }
         InputDevice device = InputDevice.getDevice(deviceId);
         // We cannot use InputDevice.isVirtual before API 16, so let's accept
-        // only nonnegative device ids (VIRTUAL_KEYBOARD equals -1)
-        if ((device == null) || (deviceId < 0)) {
+        // only nonnegative device ids (VIRTUAL_KEYBOARD equals -1).
+        // Hasil null tidak di-cache: perangkat bisa muncul lagi.
+        if (device == null) {
             return false;
         }
         int sources = device.getSources();
@@ -115,10 +152,28 @@ public class SDLControllerManager
         }
         */
 
-        return ((sources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0 ||
+        boolean result = ((sources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0 ||
                 ((sources & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD) ||
                 ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)
         );
+        synchronized (sJoystickCacheLock) {
+            int n = sJoystickCacheIds.length;
+            for (int i = 0; i < n; i++) {
+                if (sJoystickCacheIds[i] == deviceId) {
+                    sJoystickCacheVals[i] = result;
+                    return result;
+                }
+            }
+            int[] ids = new int[n + 1];
+            boolean[] vals = new boolean[n + 1];
+            System.arraycopy(sJoystickCacheIds, 0, ids, 0, n);
+            System.arraycopy(sJoystickCacheVals, 0, vals, 0, n);
+            ids[n] = deviceId;
+            vals[n] = result;
+            sJoystickCacheIds = ids;
+            sJoystickCacheVals = vals;
+        }
+        return result;
     }
 
 }
@@ -198,6 +253,8 @@ class SDLJoystickHandler_API16 extends SDLJoystickHandler {
         }
     }
 
+    private static final RangeComparator RANGE_COMPARATOR = new RangeComparator();
+
     private final ArrayList<SDLJoystick> mJoysticks;
 
     public SDLJoystickHandler_API16() {
@@ -208,12 +265,14 @@ class SDLJoystickHandler_API16 extends SDLJoystickHandler {
     @Override
     public void pollInputDevices() {
         int[] deviceIds = InputDevice.getDeviceIds();
+        SDLControllerManager.noteDeviceIds(deviceIds);
 
         for (int device_id : deviceIds) {
             if (SDLControllerManager.isDeviceSDLJoystick(device_id)) {
                 SDLJoystick joystick = getJoystick(device_id);
                 if (joystick == null) {
                     InputDevice joystickDevice = InputDevice.getDevice(device_id);
+                    if (joystickDevice == null) continue;
                     joystick = new SDLJoystick();
                     joystick.device_id = device_id;
                     joystick.name = joystickDevice.getName();
@@ -222,7 +281,7 @@ class SDLJoystickHandler_API16 extends SDLJoystickHandler {
                     joystick.hats = new ArrayList<InputDevice.MotionRange>();
 
                     List<InputDevice.MotionRange> ranges = joystickDevice.getMotionRanges();
-                    Collections.sort(ranges, new RangeComparator());
+                    Collections.sort(ranges, RANGE_COMPARATOR);
                     for (InputDevice.MotionRange range : ranges) {
                         if ((range.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) != 0) {
                             if (range.getAxis() == MotionEvent.AXIS_HAT_X || range.getAxis() == MotionEvent.AXIS_HAT_Y) {
@@ -374,10 +433,8 @@ class SDLJoystickHandler_API19 extends SDLJoystickHandler_API16 {
         return axis_mask;
     }
 
-    @Override
-    public int getButtonMask(InputDevice joystickDevice) {
-        int button_mask = 0;
-        int[] keys = new int[] {
+    // Statis: dulu dialokasi ulang tiap perangkat ditambahkan.
+    private static final int[] BUTTON_MASK_KEYS = {
             KeyEvent.KEYCODE_BUTTON_A,
             KeyEvent.KEYCODE_BUTTON_B,
             KeyEvent.KEYCODE_BUTTON_X,
@@ -418,8 +475,8 @@ class SDLJoystickHandler_API19 extends SDLJoystickHandler_API16 {
             KeyEvent.KEYCODE_BUTTON_14,
             KeyEvent.KEYCODE_BUTTON_15,
             KeyEvent.KEYCODE_BUTTON_16,
-        };
-        int[] masks = new int[] {
+    };
+    private static final int[] BUTTON_MASK_MASKS = {
             (1 << 0),   // A -> A
             (1 << 1),   // B -> B
             (1 << 2),   // X -> X
@@ -459,11 +516,15 @@ class SDLJoystickHandler_API19 extends SDLJoystickHandler_API16 {
             0xFFFFFFFF,  // 14 -> ??
             0xFFFFFFFF,  // 15 -> ??
             0xFFFFFFFF,  // 16 -> ??
-        };
-        boolean[] has_keys = joystickDevice.hasKeys(keys);
-        for (int i = 0; i < keys.length; ++i) {
+    };
+
+    @Override
+    public int getButtonMask(InputDevice joystickDevice) {
+        int button_mask = 0;
+        boolean[] has_keys = joystickDevice.hasKeys(BUTTON_MASK_KEYS);
+        for (int i = 0; i < BUTTON_MASK_KEYS.length; ++i) {
             if (has_keys[i]) {
-                button_mask |= masks[i];
+                button_mask |= BUTTON_MASK_MASKS[i];
             }
         }
         return button_mask;
@@ -536,6 +597,7 @@ class SDLHapticHandler {
         boolean hasVibratorService = false;
 
         int[] deviceIds = InputDevice.getDeviceIds();
+        SDLControllerManager.noteDeviceIds(deviceIds);
         // It helps processing the device ids in reverse order
         // For example, in the case of the XBox 360 wireless dongle,
         // so the first controller seen by SDL matches what the receiver
@@ -545,6 +607,7 @@ class SDLHapticHandler {
             SDLHaptic haptic = getHaptic(deviceIds[i]);
             if (haptic == null) {
                 InputDevice device = InputDevice.getDevice(deviceIds[i]);
+                if (device == null) continue;
                 Vibrator vib = device.getVibrator();
                 if (vib != null) {
                     if (vib.hasVibrator()) {

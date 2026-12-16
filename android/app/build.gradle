@@ -11,8 +11,8 @@ android {
         applicationId 'com.zuher.wots2'
         minSdk 24
         targetSdk 34
-        versionCode 14
-        versionName 'Beta 2'
+        versionCode 17
+        versionName 'Beta 5'
         ndk {
             // Snapdragon 680 is 64-bit; one ABI only, on purpose.
             abiFilters 'arm64-v8a'

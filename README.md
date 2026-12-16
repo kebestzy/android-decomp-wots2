@@ -20,7 +20,7 @@ belum terkonfirmasi di perangkat. Anggap build ini untuk pengujian.
 
 1. Ambil APK terbaru dari halaman
    [Releases](https://github.com/kebestzy/android-decomp-wots2/releases) fork ini
-   (saat ini **Beta 4**, ditandai *pre-release*).
+   (saat ini **Beta 5**, ditandai *pre-release*).
 2. Install APK-nya (arm64-v8a, Android 7.0/API 24 ke atas). Build berikutnya
    bisa di-install menimpa; save, setting, dan backup tidak hilang.
 3. Buka app, pilih file ISO game **milikmu sendiri** lewat pemilih file.
@@ -51,6 +51,12 @@ Kamu harus menyediakan salinan game yang sah milikmu sendiri.
 - **Headroom GPU (Beta 4)**: present quad menggantikan blit fullscreen,
   blend-off diperluas ke overlay/cut-out yang terbukti alpha penuh,
   budget texel untuk generasi mipmap saat transisi.
+- **Efek hit/kill & GC (Beta 5)**: run partikel efek tidak lagi reset
+  state render di antara batch, primitif tak terlihat (alpha nol/
+  degenerate/di luar layar) diskip, shader fragment khusus efek, dan
+  alokasi Java di hot path dipangkas (poll gamepad tanpa full-scan IPC
+  berkala, cache device SDL, accelerometer mati, reuse objek touch/
+  toast/rumble) supaya sticky GC tidak mengganggu frame.
 - **Touch control ala AetherSX2/PPSSPP**: layout DualShock, tombol aksi
   lingkaran berikon △ ○ ✕ □, D-Pad salib, analog ring + knob, bahu pill,
   editor posisi/ukuran/visibilitas per tombol dengan preset, haptic,

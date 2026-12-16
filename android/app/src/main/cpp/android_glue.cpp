@@ -760,7 +760,7 @@ extern "C" int SDL_main(int argc, char* argv[]) {
     time_t t = time(nullptr);
     char when[64] = {};
     strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", localtime(&t));
-    printf("\n===== WOTS2 Android Beta 4 start %s =====\n", when);
+    printf("\n===== WOTS2 Android Beta 5 start %s =====\n", when);
     printf("[android] data=%s files=%s\n", dataDir.c_str(), g_filesDir.c_str());
     // Guest-region reservation diagnostics from library load (see above):
     // which guest addresses were free/occupied, and by what.
@@ -777,6 +777,10 @@ extern "C" int SDL_main(int argc, char* argv[]) {
     // Upstream knobs: no dlopen'd mods on Android (settings are applied
     // directly), movies skipped (no decoder in this build), saves in the
     // app files dir, starting volume from settings.
+    // Beta 5 GC audit: the game never reads the accelerometer; stop SDL
+    // from exposing it as a joystick (the Java side no longer registers
+    // the sensor either).  Must precede SDL_Init.
+    setenv("SDL_HINT_ACCELEROMETER_AS_JOYSTICK", "0", 1);
     setenv("WOTS2_MODS", "0", 1);
     setenv("WOTS2_MOVIES", "0", 1);
     setenv("WOTS2_CARD", (g_filesDir + "/wots2_card").c_str(), 1);

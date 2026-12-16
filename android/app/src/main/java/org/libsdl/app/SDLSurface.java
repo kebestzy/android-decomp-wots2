@@ -300,6 +300,19 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
 
     // Sensor events
     public void enableSensor(int sensortype, boolean enabled) {
+        // WOTS2 (Beta 5): accelerometer tidak dipakai game sama sekali,
+        // tapi SDL mendaftarkannya di SENSOR_DELAY_GAME sehingga
+        // onSensorChanged + onNativeAccel jalan terus sia-sia (CPU/baterai
+        // + sampah event).  Semua jalur enable/disable (resume pertama di
+        // SDLActivity, handleResume/handlePause) lewat sini, jadi guard
+        // satu titik ini mematikannya tanpa menyentuh init SDL.
+        // Orientasi yang dulu ikut diperbarui dari sensor sekarang
+        // dilaporkan SDLActivity.onConfigurationChanged dari rotasi layar.
+        // Pasangan native yang disarankan: SDL_HINT_ACCELEROMETER_AS_JOYSTICK=0
+        // supaya SDL juga tidak membuat joystick accelerometer semu.
+        if (sensortype == Sensor.TYPE_ACCELEROMETER) {
+            return;
+        }
         // TODO: This uses getDefaultSensor - what if we have >1 accels?
         if (enabled) {
             mSensorManager.registerListener(this,

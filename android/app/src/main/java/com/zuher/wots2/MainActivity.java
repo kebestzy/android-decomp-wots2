@@ -89,7 +89,7 @@ public final class MainActivity extends Activity {
         TextView overline = Ui.overline(this, "WAY OF THE SAMURAI 2");
         overline.setLayoutParams(Ui.matchWidth(this, 4));
         column.addView(overline);
-        TextView title = Ui.title(this, "WOTS2 Android Beta 4");
+        TextView title = Ui.title(this, "WOTS2 Android Beta 5");
         title.setLayoutParams(Ui.matchWidth(this, 6));
         column.addView(title);
         column.addView(Ui.caption(this,

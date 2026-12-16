@@ -99,6 +99,13 @@ public final class TouchOverlayView extends View {
     // Objek gambar dipakai ulang (tanpa alokasi per frame / bitmap).
     private final Path shapePath = new Path();
     private final RectF shapeRect = new RectF();
+    private final Paint.FontMetrics fmReuse = new Paint.FontMetrics();
+    // Scratch stickVector: pemanggil (drawStick/sendState) langsung
+    // mengonsumsi nilainya sebelum panggilan berikutnya.
+    private final float[] stickScratch = new float[2];
+    // Density tidak berubah selama activity hidup (perubahan density
+    // membuat activity dibuat ulang; configChanges tidak mencakupnya).
+    private final float density;
     private DashPathEffect ghostDash;
     private boolean editMode;
     private boolean autoHidden;   // gamepad terhubung + hideTouchOnPad (dari GameActivity)
@@ -123,6 +130,7 @@ public final class TouchOverlayView extends View {
 
     public TouchOverlayView(Context context, SettingsStore settings) {
         super(context);
+        this.density = context.getResources().getDisplayMetrics().density;
         this.settings = settings;
         this.prefs = context.getApplicationContext()
                 .getSharedPreferences("settings", Context.MODE_PRIVATE);
@@ -418,13 +426,14 @@ public final class TouchOverlayView extends View {
     // ---- Layout & gambar ----
 
     private float dp(float v) {
-        return v * getResources().getDisplayMetrics().density;
+        return v * density;
     }
 
     private void layoutControls() {
         int w = getWidth(), h = getHeight();
         if (w == 0 || h == 0) return;
-        for (Control c : controls) {
+        for (int i = 0; i < controls.size(); i++) {
+            Control c = controls.get(i);
             c.x = settings.layoutX(c.id, c.defX) * w;
             c.y = settings.layoutY(c.id, c.defY) * h;
         }
@@ -496,7 +505,8 @@ public final class TouchOverlayView extends View {
         super.onDraw(canvas);
         if (overlayHidden()) return;
         int alpha = (int) (255 * settings.opacity / 100f);
-        for (Control c : controls) {
+        for (int ci = 0; ci < controls.size(); ci++) {
+            Control c = controls.get(ci);
             boolean ghost = editMode && !c.shown;
             if (!c.shown && !editMode) continue;
             if (c.type == TYPE_SWIPE && !editMode) continue;  // swipe tak digambar saat main
@@ -872,8 +882,8 @@ public final class TouchOverlayView extends View {
                            int color, float sizePx) {
         text.setColor(color);
         text.setTextSize(sizePx);
-        Paint.FontMetrics fm = text.getFontMetrics();
-        canvas.drawText(label, cx, cy - (fm.ascent + fm.descent) / 2f, text);
+        text.getFontMetrics(fmReuse);
+        canvas.drawText(label, cx, cy - (fmReuse.ascent + fmReuse.descent) / 2f, text);
     }
 
     private Pointer holderOf(Control c) {
@@ -884,13 +894,15 @@ public final class TouchOverlayView extends View {
         return null;
     }
 
-    /** Normalised stick vector -1..1, deadzone settings + circle-to-square. */
+    /** Normalised stick vector -1..1, deadzone settings + circle-to-square.
+     *  Mengembalikan stickScratch yang sama tiap panggilan — salin dulu
+     *  bila nilainya harus hidup melewati panggilan stickVector berikutnya. */
     private float[] stickVector(Pointer p, float radiusPx) {
         float dx = (p.curX - p.originX) / radiusPx;
         float dy = (p.curY - p.originY) / radiusPx;
         float len = (float) Math.hypot(dx, dy);
         float dz = Math.max(0f, Math.min(0.40f, settings.stickDeadzone / 100f));
-        if (len < dz || len == 0f) return new float[]{0, 0};
+        if (len < dz || len == 0f) { stickScratch[0] = 0; stickScratch[1] = 0; return stickScratch; }
         if (len > 1f) { dx /= len; dy /= len; len = 1f; }
         // Rescale past the deadzone, then stretch circle toward square
         // (max 1.3) like pad.cpp does for gamepads.
@@ -903,7 +915,9 @@ public final class TouchOverlayView extends View {
             dx *= gain;
             dy *= gain;
         }
-        return new float[]{clamp(dx), clamp(dy)};
+        stickScratch[0] = clamp(dx);
+        stickScratch[1] = clamp(dy);
+        return stickScratch;
     }
 
     private static float clamp(float v) {
@@ -928,7 +942,7 @@ public final class TouchOverlayView extends View {
         int lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
         boolean lstickHeld = false, rstickHeld = false;
         Pointer dpadPointer = null, swipePointer = null;
-        for (Control c : controls) c.pressed = false;
+        for (int i = 0; i < controls.size(); i++) controls.get(i).pressed = false;
         for (int i = 0; i < pointers.size(); i++) {
             Pointer p = pointers.valueAt(i);
             if (p.kind == KIND_SWIPE) {
@@ -987,7 +1001,8 @@ public final class TouchOverlayView extends View {
     private Control controlAt(float x, float y, boolean edit) {
         Control best = null;
         float bestDist = Float.MAX_VALUE;
-        for (Control c : controls) {
+        for (int i = 0; i < controls.size(); i++) {
+            Control c = controls.get(i);
             if (!edit && (!c.shown || c.type == TYPE_SWIPE)) continue;
             float r = Math.max(radiusPx(c), dp(24));  // hit area >= 48dp
             float d = (float) Math.hypot(x - c.x, y - c.y);
@@ -1003,7 +1018,8 @@ public final class TouchOverlayView extends View {
     private Control buttonAt(float x, float y) {
         Control best = null;
         float bestDist = Float.MAX_VALUE;
-        for (Control c : controls) {
+        for (int i = 0; i < controls.size(); i++) {
+            Control c = controls.get(i);
             if (!c.shown || c.type != TYPE_BUTTON) continue;
             float r = Math.max(radiusPx(c), dp(24));
             float d = (float) Math.hypot(x - c.x, y - c.y);

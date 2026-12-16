@@ -49,7 +49,7 @@ public final class LogsActivity extends Activity {
         title.setLayoutParams(Ui.matchWidth(this, 2));
         root.addView(title);
         TextView sub = Ui.caption(this,
-                "WOTS2 Android Beta 4 — buat laporan crash. Salin atau ekspor "
+                "WOTS2 Android Beta 5 — buat laporan crash. Salin atau ekspor "
                         + "isinya, lalu kirim bersama ceritanya.");
         sub.setLayoutParams(Ui.matchWidth(this, 12));
         root.addView(sub);
@@ -92,7 +92,7 @@ public final class LogsActivity extends Activity {
 
     private String buildContent() {
         StringBuilder sb = new StringBuilder();
-        sb.append("=== WOTS2 Android log (Beta 4) ===\n");
+        sb.append("=== WOTS2 Android log (Beta 5) ===\n");
         try {
             PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
             sb.append("App: ").append(pi.versionName).append(" (").append(pi.versionCode).append(")\n");
