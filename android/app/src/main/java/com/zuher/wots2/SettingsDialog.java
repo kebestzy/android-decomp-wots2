@@ -236,6 +236,10 @@ public final class SettingsDialog {
                 "A/B Beta 3: ekspansi tekstur besar langsung semua, tanpa antrean anti-stall.",
                 s.debugNoTexBudget);
         diag.addView(debugNoTexBudget.view);
+        Ui.SwitchRow debugNoPresentQuad = Ui.switchRow(activity, "Present blit lama (debug)",
+                "A/B Beta 4: tampilkan frame pakai glBlitFramebuffer lama, bukan quad present.",
+                s.debugNoPresentQuad);
+        diag.addView(debugNoPresentQuad.view);
         root.addView(diag);
 
         ScrollView scroll = new ScrollView(activity);
@@ -270,6 +274,7 @@ public final class SettingsDialog {
                     s.debugMapTile = MAP_TILE_VALUES[mapTile.getSelectedItemPosition()];
                     s.debugNoBlendOff = debugNoBlendOff.isChecked();
                     s.debugNoTexBudget = debugNoTexBudget.isChecked();
+                    s.debugNoPresentQuad = debugNoPresentQuad.isChecked();
                     s.save();
                     s.applyLive();
                     if (listener != null) listener.onSettingsChanged();

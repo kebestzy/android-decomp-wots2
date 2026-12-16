@@ -103,7 +103,14 @@ struct FastGate {
     bool texOpaque = false;    // classify_texture_alpha().fullyOpaque
     bool vertOpaque = false;   // every vertex alpha >= 1.0
     bool cutout = false;       // cut-out texture (two-pass fringe)
-    bool overlay = false;      // blended overlay group (no depth write)
+    bool overlay = false;      // blended overlay group (no depth write).
+                               // Beta 4: no longer blocks the lever -- the
+                               // overlay state only lowers the alpha ref
+                               // (0.02, still unreachable at c.a == 1) and
+                               // turns the depth mask off, which blend_off
+                               // does not touch; blending at alpha 1 is
+                               // the identity either way, and the draw
+                               // order / depth state are unchanged.
     bool blendNormal = false;  // recorded blend is Normal
     bool inTarget = false;     // drawing into the square target texture
     bool classicKind = false;  // shader uKind == 0 (no modern lighting)
@@ -111,8 +118,30 @@ struct FastGate {
 };
 
 inline bool fast_opaque_eligible(const FastGate& g) {
-    return g.enabled && g.texOpaque && g.vertOpaque && !g.cutout && !g.overlay &&
+    return g.enabled && g.texOpaque && g.vertOpaque && !g.cutout &&
            g.blendNormal && !g.inTarget && g.classicKind && g.fogOk;
+}
+
+// Beta 4: the cut-out first pass (uCutout == 1) may also go out
+// blend-off, keeping its discard program.  Proof (classic path): the
+// discard runs on c.a = t.a * vColor.a against alphaRef 0.5, then
+// uCutout == 1 rewrites c.a = vColor.a; with every vertex alpha >= 1
+// the survivors all have c.a >= 1 (clamped to 1), so Normal blending
+// is the identity for exactly the fragments that survive, and the
+// discarded ones write nothing either way.  The fog-far discard stays
+// in the (discard) program, so fog needs no gate here.  The fringe
+// second pass (uCutout == 2) still blends: mip-filtered edge alpha is
+// genuinely between 0 and 1 there.
+struct CutoutGate {
+    bool enabled = false;
+    bool vertOpaque = false;
+    bool blendNormal = false;
+    bool inTarget = false;
+    bool classicKind = false;
+};
+inline bool cutout_pass1_blend_off(const CutoutGate& g) {
+    return g.enabled && g.vertOpaque && g.blendNormal && !g.inTarget &&
+           g.classicKind;
 }
 
 }  // namespace hal::gs::alpha

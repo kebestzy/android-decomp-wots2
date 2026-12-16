@@ -1,9 +1,16 @@
 #include "native/archive.h"
+#include "native/decompress.h"
 #include "native/guest.h"
+#include "hal/gs.h"
 
+#include <chrono>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <list>
+#include <mutex>
+#include <unordered_map>
 
 namespace {
 
@@ -39,142 +46,6 @@ bool starts_with_nocase(const std::string& s, const char* prefix) {
         if (toupper((unsigned char)s[i]) != toupper((unsigned char)prefix[i]))
             return false;
     return true;
-}
-
-// 0x1420B0: Okumura LZSS, 4 KB zero-filled window, write position 0xFEE.
-void lzss_decompress(const std::vector<u8>& src, std::vector<u8>& out, u32 size) {
-    u8 window[4096] = {};
-    u32 wpos = 0xFEE, ip = 0, flags = 0;
-    out.clear();
-    out.reserve(size);
-    while (out.size() < size) {
-        flags >>= 1;
-        if (!(flags & 0x100)) {
-            if (ip >= src.size()) break;
-            flags = src[ip++] | 0xFF00;
-        }
-        if (flags & 1) {
-            if (ip >= src.size()) break;
-            u8 c = src[ip++];
-            out.push_back(c);
-            window[wpos] = c;
-            wpos = (wpos + 1) & 0xFFF;
-        } else {
-            if (ip + 1 >= src.size()) break;
-            u8 lo = src[ip], hi = src[ip + 1];
-            ip += 2;
-            u32 pos = lo | ((hi & 0xF0) << 4);
-            u32 len = (hi & 0x0F) + 3;
-            for (u32 i = 0; i < len; i++) {
-                u8 c = window[(pos + i) & 0xFFF];
-                out.push_back(c);
-                window[wpos] = c;
-                wpos = (wpos + 1) & 0xFFF;
-            }
-        }
-    }
-    out.resize(size);
-}
-
-// 0x142430: LZO1X.
-bool lzo1x_decompress(const std::vector<u8>& src, std::vector<u8>& out, u32 size) {
-    out.clear();
-    out.reserve(size + 16);
-    size_t ip = 0;
-    const size_t n = src.size();
-
-    auto copy_match = [&](size_t dist, size_t len) {
-        if (dist == 0 || dist > out.size())
-            return false;
-        size_t start = out.size() - dist;
-        for (size_t i = 0; i < len; i++)
-            out.push_back(out[start + i]);
-        return true;
-    };
-    auto literals = [&](size_t count) {
-        if (ip + count > n)
-            return false;
-        out.insert(out.end(), src.begin() + ip, src.begin() + ip + count);
-        ip += count;
-        return true;
-    };
-    auto extended = [&](size_t t, size_t base) {
-        while (ip < n && src[ip] == 0) { t += 255; ip++; }
-        t += base + src[ip++];
-        return t;
-    };
-
-    enum State { Start, FirstLiteralRun, Match, MatchDone, MatchNext } state = Start;
-    size_t t = src[ip];
-    if (t > 17) {
-        ip++;
-        t -= 17;
-        if (t < 4) {
-            state = MatchNext;
-        } else {
-            if (!literals(t)) return false;
-            state = FirstLiteralRun;
-        }
-    }
-
-    for (;;) {
-        if (ip >= n)
-            return false;
-        switch (state) {
-        case Start:
-            t = src[ip++];
-            if (t >= 16) { state = Match; break; }
-            if (t == 0) t = extended(t, 15);
-            if (!literals(t + 3)) return false;
-            state = FirstLiteralRun;
-            break;
-
-        case FirstLiteralRun:
-            t = src[ip++];
-            if (t >= 16) { state = Match; break; }
-            if (!copy_match(1 + 0x800 + (t >> 2) + ((size_t)src[ip] << 2), 3)) return false;
-            ip++;
-            state = MatchDone;
-            break;
-
-        case Match:
-            if (t >= 64) {
-                size_t dist = 1 + ((t >> 2) & 7) + ((size_t)src[ip++] << 3);
-                if (!copy_match(dist, (t >> 5) - 1 + 2)) return false;
-            } else if (t >= 32) {
-                t &= 31;
-                if (t == 0) t = extended(t, 31);
-                size_t dist = 1 + (src[ip] >> 2) + ((size_t)src[ip + 1] << 6);
-                ip += 2;
-                if (!copy_match(dist, t + 2)) return false;
-            } else if (t >= 16) {
-                size_t dist = (t & 8) << 11;
-                t &= 7;
-                if (t == 0) t = extended(t, 7);
-                dist += (src[ip] >> 2) + ((size_t)src[ip + 1] << 6);
-                ip += 2;
-                if (dist == 0)                       // end-of-stream marker
-                    return out.size() == size;
-                if (!copy_match(dist + 0x4000, t + 2)) return false;
-            } else {
-                size_t dist = 1 + (t >> 2) + ((size_t)src[ip++] << 2);
-                if (!copy_match(dist, 2)) return false;
-            }
-            state = MatchDone;
-            break;
-
-        case MatchDone:
-            t = src[ip - 2] & 3;
-            state = t ? MatchNext : Start;
-            break;
-
-        case MatchNext:
-            if (!literals(t)) return false;
-            t = src[ip++];
-            state = Match;
-            break;
-        }
-    }
 }
 
 }  // namespace
@@ -258,9 +129,47 @@ bool read_overlay(const std::string& path, std::vector<u8>& out) {
 }
 
 bool read(const std::string& path, std::vector<u8>& out) {
+    // Beta 4: every read is timed into [stats]/[stall] (arc=), and
+    // decompressed files are kept in a small LRU cache.  The Beta 3
+    // stall windows (10, across 6 maps) had texMs far below ftMax
+    // and logic averages that only make sense with seconds of
+    // synchronous work in a few frames; archive reads (scripts,
+    // placement, sprite sheets, motions -- decompressed from
+    // scratch on every ask, per-byte before Beta 4) were the one
+    // load path with no timer and no cache at all.  Files in
+    // VOLUME.DAT never change, so a cached copy is the same bytes;
+    // overlay (mod) files still win and are never cached.
+    // Kill switch: WOTS2_NO_ARCHIVE_CACHE.
+    static std::mutex mutex;   // shared FILE* + cache (chara workers)
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto done = [&](bool ok, bool hit) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        hal::gs::note_archive(ok ? out.size() : 0, ms, hit);
+        return ok;
+    };
     const std::string full = with_prefix(path);
     if (read_overlays(full, out))
-        return true;
+        return done(true, false);
+
+    static const bool cacheOn = getenv("WOTS2_NO_ARCHIVE_CACHE") == nullptr;
+    struct Cached { std::vector<u8> data; std::list<std::string>::iterator lru; };
+    static std::unordered_map<std::string, Cached> cache;
+    static std::list<std::string> lru;   // oldest first
+    static size_t cacheBytes = 0;
+    constexpr size_t kCacheMaxBytes = 48u << 20;
+    constexpr size_t kCacheMaxEntry = 8u << 20;
+    if (cacheOn) {
+        auto it = cache.find(full);
+        if (it != cache.end()) {
+            lru.erase(it->second.lru);
+            lru.push_back(full);
+            it->second.lru = std::prev(lru.end());
+            out = it->second.data;
+            return done(true, true);
+        }
+    }
 
     u32 hash = name_hash(full);
     const Entry* e = nullptr;
@@ -268,26 +177,41 @@ bool read(const std::string& path, std::vector<u8>& out) {
         if (cand.hash == hash) { e = &cand; break; }
     if (!e || !g_file) {
         fprintf(stderr, "[archive] not found: %s\n", full.c_str());
-        return false;
+        return done(false, false);
     }
 
     std::vector<u8> stored(e->storedEnd - e->offset);
     fseek(g_file, (long)g_dataStart + e->offset, SEEK_SET);
     if (fread(stored.data(), 1, stored.size(), g_file) != stored.size())
-        return false;
+        return done(false, false);
 
     if (e->flags & 2) {
-        if (!lzo1x_decompress(stored, out, e->size)) {
+        if (!archive_decompress::lzo1x(stored, out, e->size)) {
             fprintf(stderr, "[archive] LZO error in %s\n", full.c_str());
-            return false;
+            return done(false, false);
         }
     } else if (e->flags & 4) {
-        lzss_decompress(stored, out, e->size);
+        archive_decompress::lzss(stored, out, e->size);
     } else {
         stored.resize(e->size);
         out.swap(stored);
     }
-    return true;
+    if (cacheOn && out.size() <= kCacheMaxEntry) {
+        Cached c;
+        c.data = out;
+        lru.push_back(full);
+        c.lru = std::prev(lru.end());
+        cacheBytes += c.data.size();
+        cache.emplace(full, std::move(c));
+        while (cacheBytes > kCacheMaxBytes && lru.size() > 1) {
+            auto victim = cache.find(lru.front());
+            if (victim == cache.end()) { lru.pop_front(); continue; }
+            cacheBytes -= victim->second.data.size();
+            cache.erase(victim);
+            lru.pop_front();
+        }
+    }
+    return done(true, false);
 }
 
 const char* asset_path(u32 id) {

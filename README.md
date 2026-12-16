@@ -20,7 +20,7 @@ belum terkonfirmasi di perangkat. Anggap build ini untuk pengujian.
 
 1. Ambil APK terbaru dari halaman
    [Releases](https://github.com/kebestzy/android-decomp-wots2/releases) fork ini
-   (saat ini **Beta 3**, ditandai *pre-release*).
+   (saat ini **Beta 4**, ditandai *pre-release*).
 2. Install APK-nya (arm64-v8a, Android 7.0/API 24 ke atas). Build berikutnya
    bisa di-install menimpa; save, setting, dan backup tidak hilang.
 3. Buka app, pilih file ISO game **milikmu sendiri** lewat pemilih file.
@@ -34,17 +34,23 @@ Kamu harus menyediakan salinan game yang sah milikmu sendiri.
 - Renderer native **OpenGL ES 3.x, arm64-v8a saja**, tanpa gl4es/ANGLE/shim.
 - Pilihan skala resolusi halus: 1,0× / 1,10× / 1,15× / 1,25× / 1,5× /
   1,75× / 2,0×, bisa diganti saat bermain.
-- **Dynamic Resolution Scaling (DRS)** opsional: turun bertahap dalam
-  ~0,3 detik saat frame berat, naik lagi sabar dan prediktif saat ringan,
-  lantai 1,0× supaya gambar tidak burik, indikator kecil saat berubah.
+- **Dynamic Resolution Scaling (DRS)** opsional: sinyal ganda (waktu GPU
+  dan waktu frame; hitch loading/logic dikecualikan supaya transisi map
+  tidak memicu penurunan), turun bertahap dalam ~0,3 detik saat frame
+  berat, naik lagi sabar dan prediktif saat ringan, lantai 1,0× supaya
+  gambar tidak burik, indikator kecil saat berubah.
 - Optimasi Snapdragon 680: mipmapping tekstur 3D & efek, GPU skinning,
   static map mesh cache + supertile merge, instancing quad 2D massal
   (layar transisi hari), batching partikel efek, blend-off untuk geometri
   opaque yang terbukti alpha penuh (early-z), pinning thread game ke
   cluster big-core, statistik performa `[stats]`/`[perf]` di log.
-- **Anti-stall loading (Beta 3)**: cache model/map persisten antar kunjungan,
-  decode karakter paralel, budget ekspansi tekstur per frame — transisi
-  district padat NPC tidak lagi menumpuk semua loading di satu frame.
+- **Anti-stall loading (Beta 3–4)**: cache model/map persisten antar kunjungan,
+  decode karakter paralel, budget ekspansi tekstur per frame, cache file
+  arsip terdekompresi + dekompresi cepat, cache sheet sprite terdekode —
+  transisi district tidak lagi menumpuk semua loading di satu frame.
+- **Headroom GPU (Beta 4)**: present quad menggantikan blit fullscreen,
+  blend-off diperluas ke overlay/cut-out yang terbukti alpha penuh,
+  budget texel untuk generasi mipmap saat transisi.
 - **Touch control ala AetherSX2/PPSSPP**: layout DualShock, tombol aksi
   lingkaran berikon △ ○ ✕ □, D-Pad salib, analog ring + knob, bahu pill,
   editor posisi/ukuran/visibilitas per tombol dengan preset, haptic,

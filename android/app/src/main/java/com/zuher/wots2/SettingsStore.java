@@ -65,6 +65,7 @@ public final class SettingsStore {
     public int debugMapTile;     // fase 1 A/B: 0=default 32, 16/32/64
     public boolean debugNoBlendOff; // Beta 2 A/B: matikan lever blend-off opaque
     public boolean debugNoTexBudget; // Beta 3 A/B: matikan budget ekspansi tekstur
+    public boolean debugNoPresentQuad; // Beta 4 A/B: present blit lama
     public boolean touchHaptic;  // getar ringan saat tombol touch ditekan
     public int stickDeadzone;    // persen 0..40
     public boolean hideTouchOnPad; // sembunyikan overlay saat gamepad terhubung
@@ -103,6 +104,7 @@ public final class SettingsStore {
         debugMapTile = prefs.getInt("debugMapTile", 0);
         debugNoBlendOff = prefs.getBoolean("debugNoBlendOff", false);
         debugNoTexBudget = prefs.getBoolean("debugNoTexBudget", false);
+        debugNoPresentQuad = prefs.getBoolean("debugNoPresentQuad", false);
         touchHaptic = prefs.getBoolean("touchHaptic", true);
         stickDeadzone = clamp(prefs.getInt("stickDeadzone", 14), 0, 40);
         hideTouchOnPad = prefs.getBoolean("hideTouchOnPad", true);
@@ -156,6 +158,7 @@ public final class SettingsStore {
         debugMapTile = intProp(p, "debugMapTile", debugMapTile);
         debugNoBlendOff = boolProp(p, "debugNoBlendOff", debugNoBlendOff);
         debugNoTexBudget = boolProp(p, "debugNoTexBudget", debugNoTexBudget);
+        debugNoPresentQuad = boolProp(p, "debugNoPresentQuad", debugNoPresentQuad);
         touchHaptic = boolProp(p, "touchHaptic", touchHaptic);
         stickDeadzone = clamp(intProp(p, "stickDeadzone", stickDeadzone), 0, 40);
         hideTouchOnPad = boolProp(p, "hideTouchOnPad", hideTouchOnPad);
@@ -185,6 +188,7 @@ public final class SettingsStore {
         p.setProperty("debugMapTile", Integer.toString(debugMapTile));
         p.setProperty("debugNoBlendOff", Boolean.toString(debugNoBlendOff));
         p.setProperty("debugNoTexBudget", Boolean.toString(debugNoTexBudget));
+        p.setProperty("debugNoPresentQuad", Boolean.toString(debugNoPresentQuad));
         p.setProperty("touchHaptic", Boolean.toString(touchHaptic));
         p.setProperty("stickDeadzone", Integer.toString(stickDeadzone));
         p.setProperty("hideTouchOnPad", Boolean.toString(hideTouchOnPad));
@@ -247,6 +251,7 @@ public final class SettingsStore {
                 .putInt("debugMapTile", debugMapTile)
                 .putBoolean("debugNoBlendOff", debugNoBlendOff)
                 .putBoolean("debugNoTexBudget", debugNoTexBudget)
+                .putBoolean("debugNoPresentQuad", debugNoPresentQuad)
                 .putBoolean("touchHaptic", touchHaptic)
                 .putInt("stickDeadzone", stickDeadzone)
                 .putBoolean("hideTouchOnPad", hideTouchOnPad)
@@ -273,6 +278,7 @@ public final class SettingsStore {
             w.write("debug_map_tile=" + debugMapTile + "\n");
             w.write("debug_no_blendoff=" + (debugNoBlendOff ? 1 : 0) + "\n");
             w.write("debug_no_texbudget=" + (debugNoTexBudget ? 1 : 0) + "\n");
+            w.write("debug_no_presentquad=" + (debugNoPresentQuad ? 1 : 0) + "\n");
             w.write("rumble_pad=" + rumblePad + "\n");
         } catch (IOException ignored) {
             // Native side falls back to SD680 defaults.

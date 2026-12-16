@@ -60,6 +60,21 @@ static int   s_physW = 640, s_physH = 448;  // the frame that is drawn into
 static float s_lw = 640.0f, s_xoff = 0.0f;  // its width in the game's pixels; the game's screen starts at s_xoff
 
 static GLuint s_program = 0, s_vao = 0, s_vbo = 0, s_white = 0;
+// Beta 4 present quad: the finished frame to the window as one
+// fullscreen triangle sampling s_fboTex, instead of
+// glBlitFramebuffer(..., GL_LINEAR) -- the blit phase measured
+// 1.7-2.2 ms of every picture at 1.75x in the Beta 3 log
+// (gpuBlit), a tenth of the 30 fps budget, for a pure upscale.
+// Same LINEAR filtering, same destination rect (aspect bars
+// included), same flip (the blit read the FBO top-down; the quad's
+// UVs do the same).  Kill switch: WOTS2_NO_PRESENT_QUAD or
+// hal::gs::set_present_quad(false) (Diagnostik) restores the blit.
+static GLuint s_programPresent = 0, s_vaoPresent = 0;
+#ifdef __ANDROID__
+static bool s_presentQuadOn = true;
+#else
+static bool s_presentQuadOn = false;
+#endif
 static GLuint s_lastFbo = 0, s_lastTex = 0;   // the frame shown last (the PS2's other buffer): read_frame
 // Beta 1 (lever bugyosyo §2.4): the copy into s_lastFbo is lazy.  Its only
 // reader is read_frame() (the Mono effect in hle.cpp; grab_frame copies the
@@ -129,6 +144,24 @@ void main() {
 }
 )";
 
+static const char* kVertexShaderPresent = R"(#version 330 core
+out vec2 vUv;
+void main() {
+    // One triangle covering the viewport; vUv (0,0) is the FBO's
+    // bottom-left texel corner, (1,1) its top-right -- the blit it
+    // replaces read (0, physH) -> (physW, 0), i.e. flipped the
+    // frame upright on the window, and so does this.
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    vUv = vec2(p.x, 1.0 - p.y);
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+static const char* kFragmentShaderPresent = R"(#version 330 core
+in vec2 vUv;
+uniform sampler2D uTex;
+out vec4 oColor;
+void main() { oColor = texture(uTex, vUv); }
+)";
 static const char* kVertexShader2dBatch = R"(#version 330 core
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec2 aUv;
@@ -892,6 +925,21 @@ struct Stats {
     // (amakaze_chou ft max 1559 ms, logic-side, Beta 2 log).
     long texNew = 0, texDeferred = 0;
     double texKB = 0, texMs = 0;
+    // Beta 4: attribute the rest of a stall window and count the new
+    // levers.  arc = archive reads (count/KB/ms + decompressed-cache
+    // hits), presQ/presB = present quad vs blit pictures, boOvl/boCut/
+    // boDef = blend-off draws the Beta 4 subsets added (overlay Mesh,
+    // cut-out first pass, deferred map overlay), mipGen/mipDef =
+    // mip chains generated vs deferred by the byte budget, and the
+    // per-window phase maxima (logic/pump/dead-texture deletion) so a
+    // >200 ms frame names its phase instead of hiding in an average.
+    long arcReads = 0, arcHits = 0;
+    double arcKB = 0, arcMs = 0;
+    long presQuad = 0, presBlit = 0;
+    long boOvl = 0, boCut = 0, boDef = 0;
+    long mipGen = 0, mipDef = 0;
+    double logicMaxMs = 0, pumpMs = 0, pumpMaxMs = 0, deadMs = 0, deadMaxMs = 0;
+    long deadTex = 0;
 };
 static Stats s_stats;
 // Per-map perf summary (0.7, Claude report #6 suggestion 3): every
@@ -1346,6 +1394,14 @@ static void set_filter(GLuint tex) {
 // played picture; the rest stay LINEAR for a frame or two and are
 // retried on their next draw.  Kill switch: WOTS2_NO_MIP_BUDGET.
 static int s_mipBudget = 1 << 30;
+// Beta 4: the count budget alone let 24 chains of up to 1024x1024
+// generate in one transition picture (gpuP95 45 ms in the Beta 3
+// amakaze stall window).  A texel budget spreads the same work over
+// a few pictures; textures waiting stay LINEAR, exactly as the
+// count budget already left them.  At least one chain a picture
+// always generates, so the queue drains.
+static long s_mipTexelBudget = 1L << 40;
+static int s_mipGenThisPlay = 0;
 // Anisotropic filtering for mipmapped 3D textures (Beta 1, §2.4 lever):
 // grazing map surfaces (the bugyosyo gate road/walls) are exactly where
 // aniso helps texture-cache behaviour, but its cost on Adreno 610 is
@@ -1401,7 +1457,14 @@ static void maybe_mipmap(u32 tex) {
         return;
     if (s_mipBudget <= 0)
         return;
+    if (s_mipGenThisPlay > 0 && (long)w * (long)h > s_mipTexelBudget) {
+        s_stats.mipDef++;
+        return;
+    }
     s_mipBudget--;
+    s_mipTexelBudget -= (long)w * (long)h;
+    s_mipGenThisPlay++;
+    s_stats.mipGen++;
     bind_tex(tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 4);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -3074,6 +3137,7 @@ static bool culled(const Cmd& c, const Frame* before) {
 // Between pictures the pose is lerped from the matching draw of
 // the frame before, like the vertices used to be.
 static long long s_lastSkinPose = -1;
+static long long s_lastSkinUboPose = -1;   // Beta 4: UBO content key (no program)
 static void upload_skin_pose(const Frame& f, const Cmd& c, const Frame* before, float t,
                              FsLocs& L, bool fast) {
     const long long key = ((long long)c.i << 2) | (before != nullptr && c.lerp ? 2 : 0) |
@@ -3081,6 +3145,13 @@ static void upload_skin_pose(const Frame& f, const Cmd& c, const Frame* before, 
     if (key == s_lastSkinPose)
         return;
     s_lastSkinPose = key;
+    // Beta 4: the bone UBO content is the same for the fast and the
+    // discard program (one binding point), so a pose drawn through
+    // both uploads its 3.5 KB once, not twice; only the per-program
+    // light uniforms below are re-sent on a program switch.
+    const long long uboKey = ((long long)c.i << 1) | (before != nullptr && c.lerp ? 1 : 0);
+    const bool uploadUbo = uboKey != s_lastSkinUboPose;
+    s_lastSkinUboPose = uboKey;
     const SkinPose& pose = f.skins[(size_t)c.i];
     static float bones[56][16];
     hal::gs::SkinLight light = pose.light;
@@ -3105,10 +3176,12 @@ static void upload_skin_pose(const Frame& f, const Cmd& c, const Frame* before, 
     } else {
         memcpy(bones, pose.bones, sizeof bones);
     }
-    glBindBuffer(GL_UNIFORM_BUFFER, s_boneUbo);
-    glBufferData(GL_UNIFORM_BUFFER, sizeof bones, bones, GL_STREAM_DRAW);
-    stats_buf(sizeof bones);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 0, s_boneUbo);
+    if (uploadUbo) {
+        glBindBuffer(GL_UNIFORM_BUFFER, s_boneUbo);
+        glBufferData(GL_UNIFORM_BUFFER, sizeof bones, bones, GL_STREAM_DRAW);
+        stats_buf(sizeof bones);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, s_boneUbo);
+    }
     glUniform1i(L.boneCount, pose.boneCount);
     glUniform3fv(L.skinAmbient, 1, light.ambient);
     glUniform3fv(L.skinTint, 1, light.tint);
@@ -3134,6 +3207,8 @@ static void play(const Frame& f, const Frame* before, float t) {
     {
         static const int mipBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1 << 30) : 24;
         s_mipBudget = mipBudget;
+        s_mipTexelBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1L << 40) : (2L << 20);
+        s_mipGenThisPlay = 0;
     }
     s_playEyeSet = f.world.set;
     if (f.world.set) {
@@ -3147,6 +3222,7 @@ static void play(const Frame& f, const Frame* before, float t) {
     lighting_begin(f, before, t);
     state_reset();          // lighting/shadow passes changed GL state freely
     s_lastSkinPose = -1;
+    s_lastSkinUboPose = -1;
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glViewport(0, 0, s_physW, s_physH);
     state_2d();
@@ -3185,26 +3261,50 @@ static void play(const Frame& f, const Frame* before, float t) {
                 apply_blend(d.blend);               // (as the map drew it)
             bias(d.bias);
             overlay(true);
+            // Beta 4: a deferred overlay draw proven opaque (texture
+            // alpha all 255, vertex alpha all >= 1, Normal blend)
+            // blends as the identity, so it goes out blend-off with
+            // its discard program and depth-mask-off state unchanged
+            // (hal/alpha_opaque.h).  The fog-far discard stays live.
+            bool vertOpaque = false;
+            MeshCacheEntry* entry = nullptr;
+            const Vertex3* dynVerts = nullptr;
+            if (d.c->meshKind == 1) {
+                entry = ensure_static(d.c->cacheKey, d.c->tex,
+                                      (const hal::gs::Vtx3*)d.c->src, d.c->count, false);
+                if (!entry) continue;
+                vertOpaque = entry->vertOpaque;
+            } else {
+                dynVerts = verts3(f, *d.c, before, t);
+                vertOpaque = d.c->count > 0;
+                for (int i = 0; i < d.c->count && vertOpaque; i++)
+                    vertOpaque = hal::gs::alpha::vertex_alpha_full_f(dynVerts[i].a);
+            }
+            const bool boDef = blend_off_enabled() && s_viewKind == 0 &&
+                               d.blend == (int)hal::gs::Blend::Normal &&
+                               s_texOpaque.count(d.c->tex) != 0 && vertOpaque;
+            if (boDef) {
+                blend_off();
+                s_stats.boDef++;
+            }
             FsLocs& L = ensure_prog3d(s_program3d, s_locs3d);
             maybe_mipmap(d.c->tex);
             bind_tex(d.c->tex);
             set_cutout(L, 0);
             set_wrap(d.c->tex, GL_REPEAT);
-            if (d.c->meshKind == 1) {
-                MeshCacheEntry* e = ensure_static(d.c->cacheKey, d.c->tex,
-                                                  (const hal::gs::Vtx3*)d.c->src, d.c->count, false);
-                if (!e) continue;
+            if (entry) {
                 s_stats.staticHits++;
-                s_stats.staticSavedKB += (double)e->bytes / 1024.0;
-                bind_vao(e->vao);
+                s_stats.staticSavedKB += (double)entry->bytes / 1024.0;
+                bind_vao(entry->vao);
                 glDrawArrays(gl_prim(d.c->prim), 0,
-                             e->count < d.c->count ? e->count : d.c->count);
+                             entry->count < d.c->count ? entry->count : d.c->count);
             } else {
-                const Vertex3* v = verts3(f, *d.c, before, t);
-                GLuint buf = fresh_vbo3(v, d.c->count);
+                GLuint buf = fresh_vbo3(dynVerts, d.c->count);
                 glDrawArrays(gl_prim(d.c->prim), 0, d.c->count);
                 drop_fresh(buf);
             }
+            if (boDef)
+                blend_restore();
             stats_draw((int)hal::gs::View::Map, d.c->count);
             s_stats.mapCatDraws[2]++;
             s_stats.mapCatVerts[2] += d.c->count;
@@ -3668,7 +3768,7 @@ static void play(const Frame& f, const Frame* before, float t) {
             // no-discard program -- early-z/HSR territory on Adreno.
             // The fog-far discard must also be unreachable: fog off, or
             // (map/model world box) the whole box nearer than fog far.
-            const bool category = !s_overlayOn && !cutout && !s_inTarget &&
+            const bool category = !cutout && !s_inTarget &&
                                   curBlend == (int)hal::gs::Blend::Normal &&
                                   s_viewKind == 0;
             bool fogOk = s_viewFog[3] <= 0.5f;
@@ -3714,11 +3814,25 @@ static void play(const Frame& f, const Frame* before, float t) {
                 if (fast) {
                     s_stats.blendOffDraws++;
                     s_stats.blendOffVerts += drawCount;
+                    if (s_overlayOn)
+                        s_stats.boOvl++;
                 } else if (gate.texOpaque && gate.vertOpaque && !fogOk) {
                     s_stats.fogBlockDraws++;
                 }
             }
-            if (fast)
+            // Beta 4: cut-out first pass blend-off (discard program
+            // kept; proof in hal/alpha_opaque.h).  The fringe pass
+            // below re-enables blending via overlay(true).
+            hal::gs::alpha::CutoutGate cg;
+            cg.enabled = blend_off_enabled();
+            cg.vertOpaque = vertOpaque;
+            cg.blendNormal = curBlend == (int)hal::gs::Blend::Normal;
+            cg.inTarget = s_inTarget;
+            cg.classicKind = s_viewKind == 0;
+            const bool cutBo = cutout && hal::gs::alpha::cutout_pass1_blend_off(cg);
+            if (cutBo)
+                s_stats.boCut++;
+            if (fast || cutBo)
                 blend_off();
             else if (!s_inTarget)
                 blend_restore();
@@ -4191,6 +4305,30 @@ void init(int width, int height, const char* title) {
         }
     }
 
+    {
+        GLuint vsp = compile(GL_VERTEX_SHADER, kVertexShaderPresent);
+        GLuint fsp = compile(GL_FRAGMENT_SHADER, kFragmentShaderPresent);
+        s_programPresent = glCreateProgram();
+        glAttachShader(s_programPresent, vsp);
+        glAttachShader(s_programPresent, fsp);
+        glLinkProgram(s_programPresent);
+        glDeleteShader(vsp);
+        glDeleteShader(fsp);
+        GLint ok = 0;
+        glGetProgramiv(s_programPresent, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[512];
+            glGetProgramInfoLog(s_programPresent, sizeof log, nullptr, log);
+            fprintf(stderr, "[GS] present program link error: %s\n", log);
+            s_programPresent = 0;   // present() falls back to the blit
+        } else {
+            glUseProgram(s_programPresent);
+            glUniform1i(glGetUniformLocation(s_programPresent, "uTex"), 0);
+            glGenVertexArrays(1, &s_vaoPresent);
+            glUseProgram(s_program);
+        }
+    }
+
     glGenVertexArrays(1, &s_vao);
     glBindVertexArray(s_vao);
     glGenBuffers(1, &s_vbo);
@@ -4573,7 +4711,36 @@ static void present() {
             glClear(GL_COLOR_BUFFER_BIT);
         }
     }
-    glBlitFramebuffer(0, s_physH, s_physW, 0, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    static const bool noPresentQuad = getenv("WOTS2_NO_PRESENT_QUAD") != nullptr;
+    if (s_presentQuadOn && !noPresentQuad && s_programPresent != 0) {
+        // Beta 4 quad present (see s_programPresent).  State is set
+        // explicitly and the caches invalidated: play() state_reset()s
+        // before the next picture anyway, and the overlay callback
+        // below binds what it needs.
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(x0, y0, x1 - x0, y1 - y0);
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDepthMask(GL_FALSE);
+        glUseProgram(s_programPresent);
+        glBindVertexArray(s_vaoPresent);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, s_fboTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        s_stats.presQuad++;
+        state_reset();
+        s_stateBlendOn = false;
+        s_stateBlendMode = -1;
+    } else {
+        glBlitFramebuffer(0, s_physH, s_physW, 0, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        s_stats.presBlit++;
+    }
     s_presentRect[0] = x0; s_presentRect[1] = y0; s_presentRect[2] = x1; s_presentRect[3] = y1;
     if (s_overlay != nullptr) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -4726,7 +4893,10 @@ void stats_tick() {
            "blendOff=%.0f/%.0f blendOffV=%.0f/%.0fk fogBlock=%.0f "
            "ft p50=%.1f p95=%.1f max=%.1f miss=%ld gpuP95=%.1f "
            "gpuPlay=%.1f gpuBlit=%.1f sw tex=%.0f prog=%.0f "
-           "realloc=%ld/%.1fms texNew=%ld/%.0fKB texMs=%.1f texDef=%ld\n",
+           "realloc=%ld/%.1fms texNew=%ld/%.0fKB texMs=%.1f texDef=%ld "
+           "arc=%ld/%.0fKB/%.1fms arcHit=%ld pres=%ldq/%ldb "
+           "boOvl=%.0f boCut=%.0f boDef=%.0f mipGen=%ld mipDef=%ld "
+           "ph logicMax=%.1f pump=%.1f/%.1f dead=%ld/%.1f/%.1f\n",
            s_stats.pictures * 1000.0 / elapsed, s_stats.frames,
            s_stats.draws / f, s_stats.culled / f, s_stats.verts / f,
            s_stats.logicMs / f, s_stats.playMs / f, s_stats.swapMs / f,
@@ -4756,7 +4926,13 @@ void stats_tick() {
            s_stats.gpuPhaseSamples ? s_stats.gpuBlitMs / s_stats.gpuPhaseSamples : -1.0,
            s_stats.texSwitch / f, s_stats.progSwitch / f,
            s_stats.reallocs, s_stats.reallocMaxMs,
-           s_stats.texNew, s_stats.texKB, s_stats.texMs, s_stats.texDeferred);
+           s_stats.texNew, s_stats.texKB, s_stats.texMs, s_stats.texDeferred,
+           s_stats.arcReads, s_stats.arcKB, s_stats.arcMs, s_stats.arcHits,
+           s_stats.presQuad, s_stats.presBlit,
+           s_stats.boOvl / f, s_stats.boCut / f, s_stats.boDef / f,
+           s_stats.mipGen, s_stats.mipDef,
+           s_stats.logicMaxMs, s_stats.pumpMs, s_stats.pumpMaxMs,
+           s_stats.deadTex, s_stats.deadMs, s_stats.deadMaxMs);
     fflush(stdout);
     // Beta 3 stall alert: one line per window whose worst frame interval
     // exceeded 200 ms, naming the map and the window's logic/play/gpu
@@ -4765,12 +4941,18 @@ void stats_tick() {
     // the missed-deadline count, as in [stats].)
     if (ftMax > 200.0) {
         printf("[stall] map=%s ftMax=%.1f logic=%.1f play=%.1f gpu=%.1f "
-               "tex=%ld/%.0fKB/%.1fms texDef=%ld miss=%ld frames=%d\n",
+               "tex=%ld/%.0fKB/%.1fms texDef=%ld miss=%ld frames=%d "
+               "arc=%ld/%.0fKB/%.1fms arcHit=%ld logicMax=%.1f "
+               "pump=%.1f/%.1f dead=%ld/%.1f/%.1f mipGen=%ld mipDef=%ld\n",
                s_mapName.empty() ? "-" : s_mapName.c_str(), ftMax,
                s_stats.logicMs / f, s_stats.playMs / f,
                s_stats.gpuSamples ? s_stats.gpuMs / s_stats.gpuSamples : -1.0,
                s_stats.texNew, s_stats.texKB, s_stats.texMs,
-               s_stats.texDeferred, s_stats.missedDeadline, s_stats.frames);
+               s_stats.texDeferred, s_stats.missedDeadline, s_stats.frames,
+               s_stats.arcReads, s_stats.arcKB, s_stats.arcMs, s_stats.arcHits,
+               s_stats.logicMaxMs, s_stats.pumpMs, s_stats.pumpMaxMs,
+               s_stats.deadTex, s_stats.deadMs, s_stats.deadMaxMs,
+               s_stats.mipGen, s_stats.mipDef);
         fflush(stdout);
     }
     // File the window under the current map + slow-window alert.
@@ -4860,16 +5042,25 @@ void end_frame() {
     double logicMsFrame = 0;
     if (s_logicStart > 0)
         logicMsFrame = stats_now() - s_logicStart;
-    if (stats_enabled())
+    if (stats_enabled()) {
         s_stats.logicMs += logicMsFrame;
+        if (logicMsFrame > s_stats.logicMaxMs)
+            s_stats.logicMaxMs = logicMsFrame;
+    }
     s_framePerf.logicMs = logicMsFrame;
     s_framePerf.cmds = (int)s_cur.cmds.size();
     // Beta 3: fill deferred texture placeholders (budgeted in sprites)
     // before play, so a texture deferred this frame can still land in
     // the picture being presented; the work is charged to texMs, not
     // to logic or play.
-    if (s_texPumpHook)
+    if (s_texPumpHook) {
+        const double pumpT0 = stats_now();
         s_texPumpHook();
+        const double pumpMs = stats_now() - pumpT0;
+        s_stats.pumpMs += pumpMs;
+        if (pumpMs > s_stats.pumpMaxMs)
+            s_stats.pumpMaxMs = pumpMs;
+    }
     size_frame();
     const int n = pictures_per_frame();
     double lastPlayMs = 0;
@@ -4955,11 +5146,29 @@ void end_frame() {
     if (now() - t0 > period)            // fell behind (loading): start counting again
         t0 = now();
 
-    for (u32 tex : s_dead) {
-        GLuint t = tex;
-        glDeleteTextures(1, &t);
+    {
+        // Beta 4: dead-texture deletion is timed (an eviction burst
+        // can land dozens of glDeleteTextures in one frame, outside
+        // logic/play/swap) and spread: at most 24 a frame, the rest
+        // next frame.  Ids in s_dead are already out of s_live and
+        // every classification set, and cannot be recycled until
+        // actually deleted, so holding them a frame is invisible.
+        static const bool noDeadBudget = getenv("WOTS2_NO_DEAD_BUDGET") != nullptr;
+        const double deadT0 = stats_now();
+        size_t n = s_dead.size();
+        if (!noDeadBudget && n > 24)
+            n = 24;
+        for (size_t i = 0; i < n; i++) {
+            GLuint t = s_dead[i];
+            glDeleteTextures(1, &t);
+        }
+        s_stats.deadTex += (long)n;
+        s_dead.erase(s_dead.begin(), s_dead.begin() + (long)n);
+        const double deadMs = stats_now() - deadT0;
+        s_stats.deadMs += deadMs;
+        if (deadMs > s_stats.deadMaxMs)
+            s_stats.deadMaxMs = deadMs;
     }
-    s_dead.clear();
     if (n > 1) {
         index_frame(s_cur);
         std::swap(s_prev, s_cur);
@@ -5080,6 +5289,14 @@ void upload_texture(u32 tex, const u8* rgba, int width, int height,
 }
 
 void set_tex_pump_hook(void (*hook)()) { s_texPumpHook = hook; }
+
+void note_archive(size_t bytes, double ms, bool cacheHit) {
+    s_stats.arcReads++;
+    s_stats.arcKB += (double)bytes / 1024.0;
+    s_stats.arcMs += ms;
+    if (cacheHit)
+        s_stats.arcHits++;
+}
 
 void note_tex_expansion(size_t bytes, double ms, bool deferred) {
     if (deferred) {
@@ -5528,6 +5745,8 @@ void end_3d() {
 int frame_count()   { return s_frame;  }
 double recent_gpu_ms() { return s_gpuEmaMs; }
 int recent_draws() { return s_recentDraws; }
+void set_present_quad(bool on) { s_presentQuadOn = on; }
+
 void set_blend_off(bool on) {
     // Live A/B for the proven-opaque lever; takes effect at the next
     // played picture.  WOTS2_NO_BLENDOFF still wins over this.

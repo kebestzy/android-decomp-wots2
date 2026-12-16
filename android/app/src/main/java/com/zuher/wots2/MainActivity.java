@@ -32,7 +32,7 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 /**
- * Launcher dua state (Beta 3, rancangan §4):
+ * Launcher dua state (Beta 4, rancangan §4):
  *  - belum ada ISO: satu CTA dominan "Pilih ISO game…";
  *  - ISO siap: tombol MAIN dominan, status ringkas, Pengaturan dan
  *    Save &amp; Backup sejajar, sisanya di seksi Lanjutan dengan tombol
@@ -89,7 +89,7 @@ public final class MainActivity extends Activity {
         TextView overline = Ui.overline(this, "WAY OF THE SAMURAI 2");
         overline.setLayoutParams(Ui.matchWidth(this, 4));
         column.addView(overline);
-        TextView title = Ui.title(this, "WOTS2 Android Beta 3");
+        TextView title = Ui.title(this, "WOTS2 Android Beta 4");
         title.setLayoutParams(Ui.matchWidth(this, 6));
         column.addView(title);
         column.addView(Ui.caption(this,

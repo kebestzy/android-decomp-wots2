@@ -61,6 +61,10 @@ void set_tex_pump_hook(void (*hook)());
 // [stats] accounting for one sprite texture expansion (CPU expand +
 // bleed + upload), or one deferral under the budget.
 void note_tex_expansion(size_t bytes, double ms, bool deferred);
+// [stats]/[stall] accounting for one archive read (Beta 4): the
+// decompressed size, the wall ms (file read + decompress, or the
+// cache copy), and whether the decompressed-file cache served it.
+void note_archive(size_t bytes, double ms, bool cacheHit);
 // A block-compressed texture (texture packs: DDS files), its mipmaps from
 // the largest down.
 enum class Compressed { DXT1, DXT3, DXT5 };
@@ -294,6 +298,12 @@ void set_frame_begin_hook(void (*hook)());
 // wires settings debug_no_blendoff to it).  WOTS2_NO_BLENDOFF also
 // disables it and wins over this setter.
 void set_blend_off(bool on);
+// Present quad (Beta 4): show the finished frame with one fullscreen
+// triangle sampling the frame texture instead of a LINEAR
+// glBlitFramebuffer (gpuBlit measured 1.7-2.2 ms/picture at 1.75x).
+// Same filtering, rect and flip.  On by default on Android, off on
+// desktop; WOTS2_NO_PRESENT_QUAD also disables it and wins.
+void set_present_quad(bool on);
 // Mipmaps for textures drawn in 3D, generated lazily on first 3D use
 // (0.5, Android): 2D/HUD textures never get them, so they stay sharp.
 void set_mipmap(bool on);

@@ -116,7 +116,7 @@ int main() {
         h = g; h.cutout = true;
         CHECK(!fast_opaque_eligible(h), "cutout -> lama (fringe dua pass)");
         h = g; h.overlay = true;
-        CHECK(!fast_opaque_eligible(h), "overlay blended -> lama");
+        CHECK(fast_opaque_eligible(h), "overlay terbukti opaque -> fast (Beta 4)");
         h = g; h.blendNormal = false;
         CHECK(!fast_opaque_eligible(h), "blend additive/subtractive -> lama");
         h = g; h.inTarget = true;
@@ -125,6 +125,23 @@ int main() {
         CHECK(!fast_opaque_eligible(h), "modern lighting -> lama");
         h = g; h.fogOk = false;
         CHECK(!fast_opaque_eligible(h), "fog far bisa discard -> lama");
+    }
+
+    // Cut-out first pass blend-off gate (Beta 4).
+    {
+        CutoutGate g;
+        g.enabled = g.vertOpaque = g.blendNormal = g.classicKind = true;
+        CHECK(cutout_pass1_blend_off(g), "cutout pass1 gate lengkap -> blend off");
+        CutoutGate h = g; h.enabled = false;
+        CHECK(!cutout_pass1_blend_off(h), "cutout pass1 kill switch -> lama");
+        h = g; h.vertOpaque = false;
+        CHECK(!cutout_pass1_blend_off(h), "cutout pass1 vertex alpha < 1 -> lama");
+        h = g; h.blendNormal = false;
+        CHECK(!cutout_pass1_blend_off(h), "cutout pass1 blend bukan Normal -> lama");
+        h = g; h.inTarget = true;
+        CHECK(!cutout_pass1_blend_off(h), "cutout pass1 target -> lama");
+        h = g; h.classicKind = false;
+        CHECK(!cutout_pass1_blend_off(h), "cutout pass1 modern lighting -> lama");
     }
 
     printf(failures ? "RESULT: %d FAILURES\n" : "RESULT: ALL PASS\n", failures);

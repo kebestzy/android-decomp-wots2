@@ -196,8 +196,8 @@ struct CachedMap {
     size_t bytes = 0;               // estimated CPU + GL size
 };
 std::list<CachedMap> g_mapCache;    // idle maps, oldest first
-constexpr size_t kMapCacheMaxIdle = 3;
-constexpr size_t kMapCacheMaxBytes = 96u << 20;
+constexpr size_t kMapCacheMaxIdle = 5;   // Beta 4: 3 -> 5 (evict-reload churn in Beta 3 log)
+constexpr size_t kMapCacheMaxBytes = 128u << 20;   // Beta 4: 96 -> 128 MB
 bool map_cache_enabled() {
     static const bool on = getenv("WOTS2_NO_MAP_CACHE") == nullptr;
     return on;

@@ -592,8 +592,22 @@ void tex_budget_frame() {
     }
 }
 bool tex_should_defer(size_t pixels) {
-    if (!tex_budget_enabled() || pixels <= kTexSmallPixels)
+    if (!tex_budget_enabled())
         return false;
+    // Beta 4: small textures used to bypass the budget entirely, so
+    // a transition frame asking for dozens of them (UI sheets, item
+    // icons, sword/object textures) stacked unbounded expansion
+    // into one logic frame -- one of the subsets that never
+    // deferred while the stall stayed.  They still expand at once
+    // normally; only when this frame has already spent twice the
+    // budget do mid-size ones queue like large ones.  Tiny ones
+    // (<= 4K texels) always expand: HUD text must not pop in.
+    if (pixels <= kTexSmallPixels) {
+        if (pixels <= 4096)
+            return false;
+        tex_budget_frame();
+        return s_texBudget.spentMs >= 2.0 * tex_budget_ms();
+    }
     tex_budget_frame();
     while (!s_pending.empty() && !hal::gs::texture_pending(s_pending.front().tex))
         s_pending.pop_front();   // destroyed while queued (sheet released)
@@ -613,6 +627,7 @@ void tex_budget_charge(size_t pixels, size_t bytes, double ms) {
 }
 void pump_pending() {
     tex_budget_frame();
+    int filled = 0;
     while (!s_pending.empty()) {
         PendingTex& p = s_pending.front();
         if (!hal::gs::texture_pending(p.tex)) {
@@ -620,7 +635,10 @@ void pump_pending() {
             continue;
         }
         const size_t pixels = (size_t)p.w * p.h, bytes = pixels * 4;
-        const bool progress = s_texBudget.large == 0;
+        // Beta 4: progress means the first fill of this pump (the
+        // old large==0 test let a queue of only small textures --
+        // newly deferrable -- drain whole in one frame).
+        const bool progress = filled == 0 && s_texBudget.large == 0;
         if (!progress && (s_texBudget.spentMs >= tex_budget_ms()
                           || s_texBudget.spentBytes >= kTexBudgetBytes))
             break;
@@ -632,6 +650,7 @@ void pump_pending() {
         const double ms = tex_now_ms() - t0;
         tex_budget_charge(pixels, bytes, ms);
         hal::gs::note_tex_expansion(bytes, ms, false);
+        filled++;
         s_pending.pop_front();
     }
 }

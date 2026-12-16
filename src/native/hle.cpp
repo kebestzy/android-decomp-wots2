@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <set>
 #include <string>
@@ -120,8 +121,76 @@ struct SheetEntry {
     u32 blob = 0;              // the file, copied into guest memory
     int loadFrame = 0;
     std::vector<u32> tbps;     // GS texture slots it holds
+    std::string cacheKey;      // Beta 4 sheet cache key (empty = owned)
 };
 std::vector<SheetEntry> g_sheets{{}};
+
+// Beta 4 decoded-sheet cache: sprite sets are reloaded on every map
+// transition (ui/GameUI/GameUI.BPM 16 times in the Beta 3 log),
+// each time re-decoding every texture's indices on the logic thread
+// and re-expanding its GL textures, while the previous copy was
+// released.  Sheets loaded by name/asset are now shared by name
+// with a refcount; idle ones are LRU-evicted past a count/byte cap
+// (their GL textures released then, on this thread).  The guest
+// blob copy and tbp registration stay per set, as the game reads
+// them.  Kill switch: WOTS2_NO_SHEET_CACHE.
+struct CachedSheet {
+    sprites::Sheet* sheet = nullptr;
+    int refs = 0;
+    size_t bytes = 0;
+    std::list<std::string>::iterator lru;
+};
+std::map<std::string, CachedSheet> g_sheetCache;
+std::list<std::string> g_sheetLru;   // oldest first
+bool sheet_cache_enabled() {
+    static const bool on = getenv("WOTS2_NO_SHEET_CACHE") == nullptr;
+    return on;
+}
+size_t sheet_est_bytes(const sprites::Sheet& sheet) {
+    size_t bytes = sheet.rects.size() * sizeof(sprites::Rect);
+    for (const sprites::Texture& t : sheet.textures) {
+        bytes += sizeof(t) + t.indices.size() + t.direct.size() + t.clutRaw.size();
+        bytes += t.glTextures.size() * (size_t)t.width * (size_t)t.height * 4 * 4 / 3;
+    }
+    return bytes;
+}
+void sheet_cache_touch(const std::string& key) {
+    auto it = g_sheetCache.find(key);
+    if (it == g_sheetCache.end())
+        return;
+    g_sheetLru.erase(it->second.lru);
+    g_sheetLru.push_back(key);
+    it->second.lru = std::prev(g_sheetLru.end());
+}
+void sheet_cache_evict() {
+    constexpr size_t kMaxIdle = 16;
+    constexpr size_t kMaxBytes = 32u << 20;
+    for (;;) {
+        size_t idle = 0, idleBytes = 0;
+        for (const auto& kv : g_sheetCache)
+            if (kv.second.refs == 0) {
+                idle++;
+                idleBytes += kv.second.bytes;
+            }
+        if (idle <= kMaxIdle && idleBytes <= kMaxBytes)
+            return;
+        bool evicted = false;
+        for (auto it = g_sheetLru.begin(); it != g_sheetLru.end(); ++it) {
+            auto found = g_sheetCache.find(*it);
+            if (found == g_sheetCache.end() || found->second.refs > 0)
+                continue;
+            printf("[sprites] evict %s bytes=%zu\n", it->c_str(), found->second.bytes);
+            found->second.sheet->release();
+            delete found->second.sheet;
+            g_sheetCache.erase(found);
+            g_sheetLru.erase(it);
+            evicted = true;
+            break;
+        }
+        if (!evicted)
+            return;
+    }
+}
 
 // Textures in "GS memory", by texture base pointer.  The real device hands
 // out VRAM and writes the base pointers into the descriptors; here they are
@@ -983,17 +1052,43 @@ void* SpriteSet_Ctor(void* mem) {
 }
 
 // The original queues an asynchronous load; here the file is read at once.
-static char load_sprite_set(void* set, std::vector<u8>& blob, const char* name) {
-    auto* sheet = new sprites::Sheet;
-    if (blob.empty() || !sheet->load(blob)) {
-        fprintf(stderr, "[sprites] failed to load %s\n", name);
-        delete sheet;
-        return 0;
+static char load_sprite_set(void* set, std::vector<u8>& blob, const char* name,
+                            bool cacheable = false) {
+    sprites::Sheet* sheet = nullptr;
+    std::string cacheKey;
+    if (cacheable && sheet_cache_enabled() && name && name[0]) {
+        auto it = g_sheetCache.find(name);
+        if (it != g_sheetCache.end()) {
+            sheet = it->second.sheet;
+            it->second.refs++;
+            cacheKey = name;
+            sheet_cache_touch(cacheKey);
+            printf("[sprites] %s: %zu sprites cache=hit\n", name, sheet->rects.size());
+        }
     }
-    printf("[sprites] %s: %zu sprites\n", name, sheet->rects.size());
+    if (!sheet) {
+        sheet = new sprites::Sheet;
+        if (blob.empty() || !sheet->load(blob)) {
+            fprintf(stderr, "[sprites] failed to load %s\n", name);
+            delete sheet;
+            return 0;
+        }
+        printf("[sprites] %s: %zu sprites\n", name, sheet->rects.size());
+        if (cacheable && sheet_cache_enabled() && name && name[0]) {
+            CachedSheet c;
+            c.sheet = sheet;
+            c.refs = 1;
+            c.bytes = sheet_est_bytes(*sheet);
+            g_sheetLru.push_back(name);
+            c.lru = std::prev(g_sheetLru.end());
+            g_sheetCache.emplace(name, c);
+            cacheKey = name;
+        }
+    }
 
     SheetEntry entry;
     entry.sheet = sheet;
+    entry.cacheKey = cacheKey;
     entry.loadFrame = hal::gs::frame_count();
     u8* copy = static_cast<u8*>(guest::alloc((u32)blob.size()));
     memcpy(copy, blob.data(), blob.size());
@@ -1024,13 +1119,13 @@ char SpriteSet_ParseSized(void* set, const void* data, u32 size) {
 char SpriteSet_Load(void* set, int assetId, int) {
     std::vector<u8> blob;
     archive::read_asset((u32)assetId, blob);
-    return load_sprite_set(set, blob, archive::asset_path((u32)assetId));
+    return load_sprite_set(set, blob, archive::asset_path((u32)assetId), true);
 }
 
 char SpriteSet_LoadByName(void* set, const char* name, const char*) {
     std::vector<u8> blob;
     archive::read(name, blob);
-    return load_sprite_set(set, blob, name);
+    return load_sprite_set(set, blob, name, true);
 }
 
 // WOTS2_LOAD_DELAY=N makes every sprite set take N frames to "load", which
@@ -1061,8 +1156,17 @@ void SpriteSet_Dtor(void* set, int flag) {
             g_gsTextures.erase(tbp);
             g_freeTbps.push_back(tbp);
         }
-        e.sheet->release();
-        delete e.sheet;
+        if (!e.cacheKey.empty()) {
+            auto it = g_sheetCache.find(e.cacheKey);
+            if (it != g_sheetCache.end() && --it->second.refs <= 0) {
+                it->second.bytes = sheet_est_bytes(*it->second.sheet);
+                sheet_cache_touch(e.cacheKey);
+                sheet_cache_evict();
+            }
+        } else {
+            e.sheet->release();
+            delete e.sheet;
+        }
         guest::free(guest::ptr(e.blob));
         e = SheetEntry{};
     }

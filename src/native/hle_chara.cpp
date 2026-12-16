@@ -76,8 +76,8 @@ std::map<int, ModelSet*> g_models;
 // WOTS2_NO_MODEL_CACHE restores the old delete-at-zero behaviour.
 std::list<int> g_idleModels;        // ids with users == 0, oldest first
 constexpr size_t kModelCacheMaxIdle = 40;
-constexpr size_t kModelCacheMaxBytes = 64u << 20;
-constexpr size_t kModelCacheByteFloor = 8;
+constexpr size_t kModelCacheMaxBytes = 96u << 20;   // Beta 4: 64 -> 96 MB
+constexpr size_t kModelCacheByteFloor = 12;   // Beta 4: 8 -> 12
 bool model_cache_enabled() {
     static const bool on = getenv("WOTS2_NO_MODEL_CACHE") == nullptr;
     return on;

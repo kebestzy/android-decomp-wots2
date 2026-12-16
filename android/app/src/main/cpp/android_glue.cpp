@@ -201,6 +201,7 @@ struct Settings {
     bool debugNoCull = false;  // fase 1 A/B kill-switch dari settings
     bool debugNoBlendOff = false;  // Beta 2 A/B: matikan lever blend-off opaque terbukti
     bool debugNoTexBudget = false; // Beta 3 A/B: matikan budget ekspansi tekstur
+    bool debugNoPresentQuad = false; // Beta 4 A/B: present blit lama, bukan quad
     int debugMapTile = 0;      // 0 = default (32), else 16/32/64
     int rumblePad = 1;         // 0 mati, 1 gamepad, 2 HP
 };
@@ -296,6 +297,7 @@ Settings read_settings_file(const std::string& filesDir) {
         else if (!strcmp(key, "debug_no_cull")) s.debugNoCull = atoi(val) != 0;
         else if (!strcmp(key, "debug_no_blendoff")) s.debugNoBlendOff = atoi(val) != 0;
         else if (!strcmp(key, "debug_no_texbudget")) s.debugNoTexBudget = atoi(val) != 0;
+        else if (!strcmp(key, "debug_no_presentquad")) s.debugNoPresentQuad = atoi(val) != 0;
         else if (!strcmp(key, "debug_map_tile")) s.debugMapTile = atoi(val);
         else if (!strcmp(key, "rumble_pad")) s.rumblePad = atoi(val);
     }
@@ -502,6 +504,7 @@ void apply_settings_now(const Settings& s) {
     hal::gs::set_lighting(l);
     hal::gs::set_mipmap(s.mipmap);
     hal::gs::set_blend_off(!s.debugNoBlendOff);
+    hal::gs::set_present_quad(!s.debugNoPresentQuad);
     hal::spu2::set_master_volume(s.volume / 100.0f);
     hal::pad::set_rumble_mode(s.rumblePad);
     printf("[android] settings applied: %.2fx (%d lines) fps=%d widescreen=%d lighting=%d volume=%d drs=%d mip=%d\n",
@@ -757,7 +760,7 @@ extern "C" int SDL_main(int argc, char* argv[]) {
     time_t t = time(nullptr);
     char when[64] = {};
     strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", localtime(&t));
-    printf("\n===== WOTS2 Android Beta 3 start %s =====\n", when);
+    printf("\n===== WOTS2 Android Beta 4 start %s =====\n", when);
     printf("[android] data=%s files=%s\n", dataDir.c_str(), g_filesDir.c_str());
     // Guest-region reservation diagnostics from library load (see above):
     // which guest addresses were free/occupied, and by what.
