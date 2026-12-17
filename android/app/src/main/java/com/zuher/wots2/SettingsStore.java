@@ -28,13 +28,7 @@ public final class SettingsStore {
     // Pre-0.5 list: a stored resIndex from an older build indexes THIS.
     private static final float[] OLD_RES_MULTS = {0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f};
     public static final String[] RES_LABELS = {
-            "1.0x (448 baris) - native PS2, default SD680",
-            "1.10x (493 baris)",
-            "1.15x (515 baris)",
-            "1.25x (560 baris)",
-            "1.5x (672 baris) - mungkin tidak stabil di SD680",
-            "1.75x (784 baris) - mungkin tidak stabil di SD680",
-            "2.0x (896 baris) - mungkin tidak stabil di SD680",
+            "1.0x", "1.10x", "1.15x", "1.25x", "1.5x", "1.75x", "2.0x",
     };
 
     public static final int CAMERA_STICK = 0;
@@ -70,6 +64,10 @@ public final class SettingsStore {
     public int stickDeadzone;    // persen 0..40
     public boolean hideTouchOnPad; // sembunyikan overlay saat gamepad terhubung
     public int rumblePad;        // 0=mati 1=gamepad 2=HP (Beta 1)
+    public int language;         // Beta 7: 0=Indonesia 1=English
+    public boolean touchEnabled; // Beta 7 submenu Tombol Layar
+    public boolean gearVisible;  // Beta 7: gear bisa disembunyikan (Back = pengaturan)
+    public boolean pauseOnSettings; // 1.0: jeda game saat pengaturan/editor terbuka (default)
 
     public SettingsStore(Context context) {
         ctx = context.getApplicationContext();
@@ -109,6 +107,10 @@ public final class SettingsStore {
         stickDeadzone = clamp(prefs.getInt("stickDeadzone", 14), 0, 40);
         hideTouchOnPad = prefs.getBoolean("hideTouchOnPad", true);
         rumblePad = clamp(prefs.getInt("rumblePad", 1), 0, 2);
+        language = clamp(prefs.getInt("language", 0), 0, 1);
+        touchEnabled = prefs.getBoolean("touchEnabled", true);
+        gearVisible = prefs.getBoolean("gearVisible", true);
+        pauseOnSettings = prefs.getBoolean("pauseOnSettings", true);
         loadPropertiesFile();
     }
 
@@ -163,6 +165,10 @@ public final class SettingsStore {
         stickDeadzone = clamp(intProp(p, "stickDeadzone", stickDeadzone), 0, 40);
         hideTouchOnPad = boolProp(p, "hideTouchOnPad", hideTouchOnPad);
         rumblePad = clamp(intProp(p, "rumblePad", rumblePad), 0, 2);
+        language = clamp(intProp(p, "language", language), 0, 1);
+        touchEnabled = boolProp(p, "touchEnabled", touchEnabled);
+        gearVisible = boolProp(p, "gearVisible", gearVisible);
+        pauseOnSettings = boolProp(p, "pauseOnSettings", pauseOnSettings);
     }
 
     private void writePropertiesFile() {
@@ -193,6 +199,10 @@ public final class SettingsStore {
         p.setProperty("stickDeadzone", Integer.toString(stickDeadzone));
         p.setProperty("hideTouchOnPad", Boolean.toString(hideTouchOnPad));
         p.setProperty("rumblePad", Integer.toString(rumblePad));
+        p.setProperty("language", Integer.toString(language));
+        p.setProperty("touchEnabled", Boolean.toString(touchEnabled));
+        p.setProperty("gearVisible", Boolean.toString(gearVisible));
+        p.setProperty("pauseOnSettings", Boolean.toString(pauseOnSettings));
         try (OutputStream out = new FileOutputStream(propertiesFile())) {
             p.store(out, "WOTS2 settings (cross-process)");
         } catch (IOException ignored) {
@@ -256,6 +266,10 @@ public final class SettingsStore {
                 .putInt("stickDeadzone", stickDeadzone)
                 .putBoolean("hideTouchOnPad", hideTouchOnPad)
                 .putInt("rumblePad", rumblePad)
+                .putInt("language", language)
+                .putBoolean("touchEnabled", touchEnabled)
+                .putBoolean("gearVisible", gearVisible)
+                .putBoolean("pauseOnSettings", pauseOnSettings)
                 .commit();
         writePropertiesFile();
         writeNativeFile();

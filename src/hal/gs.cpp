@@ -1495,8 +1495,10 @@ static void maybe_mipmap(u32 tex) {
     const int w = it->second.first, h = it->second.second;
     if (w < 16 || h < 16)
         return;
-    if (s_mipBudget <= 0)
+    if (s_mipBudget <= 0) {
+        s_stats.mipDef++;  // Beta 7: chain budget habis tercatat
         return;
+    }
     if (s_mipGenThisPlay > 0 && (long)w * (long)h > s_mipTexelBudget) {
         s_stats.mipDef++;
         return;
@@ -3247,9 +3249,9 @@ static void play(const Frame& f, const Frame* before, float t) {
     s_playVerts = 0;
     s_playFx = 0;
     {
-        static const int mipBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1 << 30) : 24;
+        static const int mipBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1 << 30) : 3;  // Beta 7: per jumlah chain
         s_mipBudget = mipBudget;
-        s_mipTexelBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1L << 40) : (1L << 20);  // Beta 6: 2M->1M texel
+        s_mipTexelBudget = getenv("WOTS2_NO_MIP_BUDGET") ? (1L << 40) : (256L << 10);  // Beta 7: 1M->256K texel
         s_mipGenThisPlay = 0;
     }
     // Beta 6 fade hitam: a cutscene/map transition can present a frame

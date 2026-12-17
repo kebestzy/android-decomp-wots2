@@ -197,6 +197,11 @@ void set_master_volume(float v) {
     s_master = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
 }
 
+void set_paused(bool paused) {
+    if (s_audio_dev)
+        SDL_PauseAudioDevice(s_audio_dev, paused ? 1 : 0);
+}
+
 void shutdown() {
     if (s_audio_dev) SDL_CloseAudioDevice(s_audio_dev);
     if (s_dump) { fclose(s_dump); s_dump = nullptr; }

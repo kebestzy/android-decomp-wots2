@@ -11,10 +11,11 @@
          inflates the ART heap reservation, a suspect in the 0.1 failure to
          map guest memory at 0x10000000. -->
     <application
-        android:label="WOTS2 Android Beta 6"
+        android:label="WOTS2"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/AppTheme"
+        android:enableOnBackInvokedCallback="true"
         android:allowBackup="true"
         android:extractNativeLibs="true">
 

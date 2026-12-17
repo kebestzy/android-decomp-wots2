@@ -11,16 +11,16 @@
 #   -> javac -> d8 -> zip -> zipalign -> apksigner (debug key)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-[ -f "$HOME/workspace/toolchain/env.sh" ] && source "$HOME/workspace/toolchain/env.sh"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$HOME/workspace/toolchain/env.sh"
 SDK="$ANDROID_SDK_ROOT"
 BT="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 APP="$ROOT/android/app/src/main"
 BUILD="$ROOT/build"
-OUT_APK="${1:-$BUILD/WOTS2-Android-Beta-6.apk}"
-VERSION_CODE=18
-VERSION_NAME="Beta 6"
+OUT_APK="${1:-$BUILD/WOTS2-1.0.apk}"
+VERSION_CODE=26
+VERSION_NAME="1.0"
 
 mkdir -p "$BUILD/apk" "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/lib/arm64-v8a"
 

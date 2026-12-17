@@ -54,6 +54,10 @@ public final class NativeBridge {
 
     public static native int nativeFrameCount();
 
+    /** 1.0: jeda game di batas frame (audio ikut jeda). Aman dipanggil
+     *  berulang; false = lanjut. */
+    public static native void nativeSetPaused(boolean paused);
+
 
     /** Called from native (game thread) when DRS changes resolution. */
     public static void onDrsIndicator(float mult) {

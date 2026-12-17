@@ -8,78 +8,84 @@
 
 Port Android dari dekompilasi *Way of the Samurai 2* (PS2, 2004): game
 berjalan native sebagai program ARM64, bukan emulasi. Renderer OpenGL ES 3
-ditulis khusus untuk Android (tanpa shim GL desktop), target perangkat
-kelas Snapdragon 680 / Adreno 610, 4 GB RAM, 30 fps.
+ditulis khusus untuk Android (tanpa shim GL desktop), dioptimalkan untuk
+perangkat kelas Snapdragon 680 / Adreno 610 dengan RAM 4 GB.
 
-**Status: BETA.** Sebagian besar sudah terverifikasi di perangkat acuan
-(Xiaomi Snapdragon 680, Android 13), tetapi belum semuanya — terutama
-cutscene api besar (ladang/hatake) yang perbaikan batching partikelnya
-belum terkonfirmasi di perangkat. Anggap build ini untuk pengujian.
+**Status: 1.0 (rilis stabil).** Diuji di perangkat acuan Xiaomi
+2201117TY (Snapdragon 680, Android 13). Nama aplikasi di launcher adalah
+**WOTS2**.
 
 ## Unduh & install
 
-1. Ambil APK terbaru dari halaman
-   [Releases](https://github.com/kebestzy/android-decomp-wots2/releases) fork ini
-   (saat ini **Beta 6**, ditandai *pre-release*).
-2. Install APK-nya (arm64-v8a, Android 7.0/API 24 ke atas). Build berikutnya
-   bisa di-install menimpa; save, setting, dan backup tidak hilang.
-3. Buka app, pilih file ISO game **milikmu sendiri** lewat pemilih file.
-   App mengekstrak dan memvalidasi isinya di perangkat.
+1. Ambil **WOTS2 1.0** dari halaman
+   [Releases](https://github.com/kebestzy/android-decomp-wots2/releases).
+2. Install APK-nya (arm64-v8a, Android 7.0/API 24 ke atas). Build
+   berikutnya bisa di-install menimpa; save, setting, backup, dan tata
+   letak tombol tidak hilang.
+3. Buka app, lalu pilih file ISO game **milikmu sendiri** lewat pemilih
+   file. App mengekstrak dan memvalidasi isinya di perangkat.
 
 **Tidak ada data game yang disertakan** — tidak di repo ini, tidak di APK.
 Kamu harus menyediakan salinan game yang sah milikmu sendiri.
 
-## Fitur port Android
+APK rilis 1.0:
 
-- Renderer native **OpenGL ES 3.x, arm64-v8a saja**, tanpa gl4es/ANGLE/shim.
-- Pilihan skala resolusi halus: 1,0× / 1,10× / 1,15× / 1,25× / 1,5× /
-  1,75× / 2,0×, bisa diganti saat bermain.
-- **Dynamic Resolution Scaling (DRS)** opsional: sinyal ganda (waktu GPU
-  dan waktu frame; hitch loading/logic dikecualikan supaya transisi map
-  tidak memicu penurunan), turun bertahap dalam ~0,3 detik saat frame
-  berat, naik lagi sabar dan prediktif saat ringan, lantai 1,0× supaya
-  gambar tidak burik, indikator kecil saat berubah.
+- File: `WOTS2-1.0.apk` (5.535.787 byte, versionName `1.0`,
+  versionCode 26)
+- SHA256: `2d9b7e824aea7d16ac0865cd8a4b0682f26235a3896625d49ad6b2719791afeb`
+
+## Fitur
+
+- Renderer native **OpenGL ES 3.x, arm64-v8a saja**, tanpa
+  gl4es/ANGLE/shim GL desktop.
+- Skala resolusi halus **1,0× / 1,10× / 1,15× / 1,25× / 1,5× / 1,75× /
+  2,0×**, bisa diganti saat bermain.
+- **Dynamic Resolution Scaling (DRS)** opsional dengan indikator di bawah
+  toggle-nya: turun bertahap saat GPU/frame berat, naik lagi saat ringan,
+  lantai 1,0× supaya gambar tidak terlalu burik. Resolusi tetap juga bisa
+  dipakai kalau perangkatmu sanggup.
+- Target **30 FPS**, plus opsi **60 FPS** (interpolasi) untuk scene dan
+  resolusi yang sanggup menanggungnya.
 - Optimasi Snapdragon 680: mipmapping tekstur 3D & efek, GPU skinning,
-  static map mesh cache + supertile merge, instancing quad 2D massal
-  (layar transisi hari), batching partikel efek, blend-off untuk geometri
-  opaque yang terbukti alpha penuh (early-z), pinning thread game ke
-  cluster big-core, statistik performa `[stats]`/`[perf]` di log.
-- **Anti-stall loading (Beta 3–4)**: cache model/map persisten antar kunjungan,
-  decode karakter paralel, budget ekspansi tekstur per frame, cache file
-  arsip terdekompresi + dekompresi cepat, cache sheet sprite terdekode —
-  transisi district tidak lagi menumpuk semua loading di satu frame.
-- **Headroom GPU (Beta 4)**: present quad menggantikan blit fullscreen,
-  blend-off diperluas ke overlay/cut-out yang terbukti alpha penuh,
-  budget texel untuk generasi mipmap saat transisi.
-- **Stall transisi & fade hitam (Beta 6)**: budget tekstur/mip lebih ketat, cache archive/sheet/map lebih besar supaya transisi tidak reload, dan frame transisi kosong yang dulu kilatan terang sekarang ditahan hitam.
-- **Efek hit/kill & GC (Beta 5)**: run partikel efek tidak lagi reset
-  state render di antara batch, primitif tak terlihat (alpha nol/
-  degenerate/di luar layar) diskip, shader fragment khusus efek, dan
-  alokasi Java di hot path dipangkas (poll gamepad tanpa full-scan IPC
-  berkala, cache device SDL, accelerometer mati, reuse objek touch/
-  toast/rumble) supaya sticky GC tidak mengganggu frame.
-- **Touch control ala AetherSX2/PPSSPP**: layout DualShock, tombol aksi
-  lingkaran berikon △ ○ ✕ □, D-Pad salib, analog ring + knob, bahu pill,
-  editor posisi/ukuran/visibilitas per tombol dengan preset, haptic,
-  auto-hide saat gamepad terhubung.
-- **Gamepad Bluetooth & USB-OTG** (lewat SDL): mapping default untuk pad
-  mode Xbox/DualShock dan sejenisnya, fallback pad generik, remapping
-  langsung tanpa restart, rumble. (Android tidak punya API gamepad WiFi
-  standar; wireless yang realistis adalah Bluetooth.)
-- **Save backup slots** di launcher: 4 slot bernama + slot auto, restore
-  otomatis membackup save aktif dulu.
-- Launcher & settings berbahasa Indonesia, menu gear di dalam game,
-  layar log dengan copy/share/export untuk laporan bug.
+  static map mesh cache + supertile merge, instancing quad 2D massal,
+  batching partikel efek, blend-off untuk geometri yang terbukti alpha
+  penuh, cache model/map/arsip/sheet untuk mengurangi stall transisi,
+  budget tekstur/mipmap per frame, dan fade transisi cutscene hitam
+  (bukan kilatan terang).
+- **Touch control ala emulator**: layout DualShock (△ ○ ✕ □, D-Pad,
+  analog, L1/L2/R1/R2, L3/R3, SELECT/START), editor tata letak panel
+  kecil untuk geser/ukuran/tampil-sembunyi per tombol, preset
+  Standar/Ringkas, reset ke tata letak bawaan, transparansi tombol yang
+  benar-benar bekerja, dan gear pengaturan kotak kecil yang bisa
+  dipindah atau disembunyikan sepenuhnya.
+- **Swipe Back** dari tepi layar membuka pengaturan di dalam game;
+  swipe lagi menutupnya. Back tidak melempar pemain langsung ke launcher.
+- **Saat pengaturan dibuka: Jeda game / Tetap jalan** — pilih game dan
+  musik berhenti total selama panel/editor terbuka, atau tetap berjalan
+  di belakangnya.
+- **Gamepad Bluetooth & USB-OTG** lewat SDL, termasuk remapping langsung
+  dan rumble. Android tidak punya API gamepad WiFi standar; wireless yang
+  realistis adalah Bluetooth atau dongle 2,4 GHz lewat USB-OTG.
+- **Save backup slots** di launcher: 4 slot bernama + slot auto; restore
+  otomatis membackup save aktif terlebih dahulu. Ini backup memory-card,
+  bukan savestate di tengah scene.
+- Antarmuka minimalis **Bahasa Indonesia / English**; bahasa dipilih di
+  launcher. Menu Tentang hanya berisi versi aplikasi dan log untuk
+  laporan bug.
 
 ## Batasan jujur
 
 - Movie `.PSS` dilewati (belum ada decoder); cutscene in-engine berjalan.
-- Belum ada savestate (ditunda) dan frameskip.
+- Belum ada savestate dan frameskip. Save backup mengikuti titik save
+  game terakhir, bukan posisi persis saat ini.
+- Transisi pindah tempat pertama kali masih bisa terasa freeze sesaat
+  saat aset dimuat; cache membantu kunjungan berikutnya, tetapi tidak
+  ada jaminan bebas stall di semua scene.
 - Volume master saja; level editor upstream tidak disertakan di Android.
-- Paket tekstur HD format S3TC bisa tampil putih di Adreno (tidak ada
-  dukungan S3TC); pakai format lain bila tersedia.
-- Performa scene terberat masih bisa turun di bawah 30 fps di 1,25×;
-  DRS membantu, bukan sulap.
+- Paket tekstur HD format S3TC bisa tampil putih di Adreno karena tidak
+  ada dukungan S3TC; pakai format lain bila tersedia.
+- Scene terberat tetap bisa turun di bawah target pada resolusi tinggi.
+  DRS membantu menjaga frame, bukan sulap.
 
 ## Build dari source
 
@@ -94,8 +100,8 @@ tools/android/build_apk.sh            # hasil di build/
 cd android && ./gradlew assembleRelease
 ```
 
-Branch ini (`android-beta`) berisi: perubahan decomp seperlunya untuk
-Android di `src/`, app Android di `android/`, skrip build & host-test di
+Branch `android-beta` berisi perubahan decomp seperlunya untuk Android
+di `src/`, app Android di `android/`, skrip build & host-test di
 `tools/android/`, dan dokumen rancangan di
 [`docs/WOTS_STABLE_RANCANGAN.md`](docs/WOTS_STABLE_RANCANGAN.md).
 

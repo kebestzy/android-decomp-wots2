@@ -33,7 +33,7 @@ import java.util.zip.ZipOutputStream;
 
 /**
  * Launcher dua state (Beta 4, rancangan §4):
- *  - belum ada ISO: satu CTA dominan "Pilih ISO game…";
+ *  - belum ada ISO: satu CTA dominan Lang.t(settings, "Pilih ISO game…", "Choose game ISO…");
  *  - ISO siap: tombol MAIN dominan, status ringkas, Pengaturan dan
  *    Save &amp; Backup sejajar, sisanya di seksi Lanjutan dengan tombol
  *    destruktif terpisah visual.
@@ -49,11 +49,17 @@ public final class MainActivity extends Activity {
     private View emptySection;
     private View readySection;
     private Button playButton;
-    private Button replaceIsoButton;
     private TextView readyStatus;
     private TextView settingsSummary;
     private AlertDialog backupDialog;
     private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private void setLanguage(int lang) {
+        if (settings.language == lang) return;
+        settings.language = lang;
+        settings.save();
+        recreate();
+    }
 
     static File gameDir(Activity a) {
         return new File(a.getFilesDir(), "game");
@@ -89,13 +95,12 @@ public final class MainActivity extends Activity {
         TextView overline = Ui.overline(this, "WAY OF THE SAMURAI 2");
         overline.setLayoutParams(Ui.matchWidth(this, 4));
         column.addView(overline);
-        TextView title = Ui.title(this, "WOTS2 Android Beta 6");
+        TextView title = Ui.title(this, "WOTS2");
         title.setLayoutParams(Ui.matchWidth(this, 6));
         column.addView(title);
-        column.addView(Ui.caption(this,
-                "Port native decomp_wots2 (bukan emulator) untuk Snapdragon 680. "
-                        + "Butuh ISO PS2 NTSC-U milikmu sendiri (SLUS-208.93); "
-                        + "tidak ada data game di APK ini."));
+        column.addView(Ui.caption(this, Lang.t(settings,
+                "Butuh ISO PS2 NTSC-U milikmu sendiri (SLUS-208.93).",
+                "Requires your own PS2 NTSC-U ISO (SLUS-208.93).")));
 
         // ── State 1: belum ada ISO ──
         emptySection = buildEmptySection();
@@ -107,31 +112,19 @@ public final class MainActivity extends Activity {
 
         // ── Pengaturan + Save & Backup sejajar ──
         column.addView(Ui.buttonRow(this,
-                Ui.secondaryButton(this, "Pengaturan", v ->
+                Ui.secondaryButton(this, Lang.t(settings, "Pengaturan", "Settings"), v ->
                         SettingsDialog.show(this, settings, () -> refreshStatus())),
                 Ui.secondaryButton(this, "Save & Backup", v -> showSaveBackups())));
 
-        // ── Lanjutan ──
-        column.addView(Ui.header(this, "LANJUTAN"));
-        replaceIsoButton = Ui.secondaryButton(this, "Ganti ISO…", v -> pickIso());
+        // Bahasa / Language (Beta 7)
         column.addView(Ui.buttonRow(this,
-                Ui.secondaryButton(this, "Log diagnostik", v ->
-                        startActivity(new Intent(this, LogsActivity.class))),
-                replaceIsoButton));
-        column.addView(Ui.buttonRow(this,
-                Ui.secondaryButton(this, "Ekspor save (zip)…", v -> exportSave()),
-                Ui.secondaryButton(this, "Impor save (zip)…", v -> importSave())));
-
-        // Destruktif dipisah visual dari tombol biasa.
-        column.addView(Ui.spacer(this, 14));
-        Button delete = Ui.destructiveButton(this, "Hapus data game hasil ekstrak",
-                v -> confirmDeleteGame());
-        delete.setLayoutParams(Ui.matchWidth(this, 4));
-        column.addView(delete);
-        column.addView(Ui.caption(this,
-                "Hanya folder hasil ekstrak ISO yang dihapus — save tidak ikut terhapus. "
-                        + "Di dalam game, tombol gir ⚙ di pojok kanan-atas membuka pengaturan "
-                        + "kapan pun. Movie opening/ending di-skip di build ini."));
+                Ui.secondaryButton(this, "Indonesia", v -> setLanguage(0)),
+                Ui.secondaryButton(this, "English", v -> setLanguage(1))));
+        Button aboutBtn = Ui.secondaryButton(this,
+                Lang.t(settings, "Tentang", "About"),
+                v -> SettingsDialog.showAbout(this, settings));
+        aboutBtn.setLayoutParams(Ui.matchWidth(this, 10));
+        column.addView(aboutBtn);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -149,15 +142,15 @@ public final class MainActivity extends Activity {
 
     private View buildEmptySection() {
         LinearLayout card = Ui.card(this);
-        TextView step = Ui.label(this, "Langkah 1 — Siapkan data game");
+        TextView step = Ui.label(this, Lang.t(settings, "Siapkan data game", "Prepare game data"));
         step.setTypeface(Typeface.DEFAULT_BOLD);
         step.setTextSize(17);
         card.addView(step);
         card.addView(Ui.caption(this,
-                "Pilih file ISO game sekali saja. Isinya diekstrak otomatis "
-                        + "(±1,5 GB ke storage app) dan ISO aslinya tidak diubah. "
-                        + "Setelah selesai, tombol MAIN muncul di sini."));
-        Button pick = Ui.primaryButton(this, "Pilih ISO game…", v -> pickIso());
+Lang.t(settings,
+                        "Pilih file ISO sekali saja; isinya diekstrak otomatis.",
+                        "Choose the ISO once; it is extracted automatically.")));
+        Button pick = Ui.primaryButton(this, Lang.t(settings, "Pilih ISO game…", "Choose game ISO…"), v -> pickIso());
         pick.setLayoutParams(Ui.matchWidth(this, 2));
         card.addView(pick);
         return card;
@@ -172,7 +165,7 @@ public final class MainActivity extends Activity {
         readyStatus.setLayoutParams(Ui.matchWidth(this, 10));
         box.addView(readyStatus);
 
-        playButton = Ui.primaryButton(this, "▶  MAIN", v -> play());
+        playButton = Ui.primaryButton(this, Lang.t(settings, "▶  MAIN", "▶  PLAY"), v -> play());
         playButton.setTextSize(24);
         playButton.setMinHeight(Ui.dp(this, 76));
         playButton.setLayoutParams(Ui.matchWidth(this, 10));
@@ -200,28 +193,25 @@ public final class MainActivity extends Activity {
         boolean ready = gameReady(this);
         emptySection.setVisibility(ready ? View.GONE : View.VISIBLE);
         readySection.setVisibility(ready ? View.VISIBLE : View.GONE);
-        if (replaceIsoButton != null) {
-            replaceIsoButton.setVisibility(ready ? View.VISIBLE : View.GONE);
-        }
         playButton.setEnabled(ready);
         if (!ready) return;
 
         File card = new File(getFilesDir(), "wots2_card");
         String save = card.isDirectory() && dirSize(card) > 0
                 ? "Save: " + human(dirSize(card))
-                : "Save: belum ada";
-        readyStatus.setText("● Data game siap (" + human(dirSize(gameDir(this))) + ")  ·  " + save);
+                : Lang.t(settings, "Save: belum ada", "Save: none yet");
+        readyStatus.setText(Lang.t(settings, "● Data game siap (", "● Game data ready (") + human(dirSize(gameDir(this))) + ")  ·  " + save);
         readyStatus.setTextColor(Ui.SUCCESS);
 
         StringBuilder sb = new StringBuilder();
         sb.append(formatMult(settings.resMult())).append("×  ·  ")
                 .append(settings.fps).append(" fps  ·  DRS ")
-                .append(settings.drs ? "nyala" : "mati")
-                .append("  ·  Widescreen ").append(settings.widescreen ? "nyala" : "mati");
+                .append(settings.drs ? Lang.t(settings, "nyala", "on") : Lang.t(settings, "mati", "off"))
+                .append("  ·  Widescreen ").append(settings.widescreen ? Lang.t(settings, "nyala", "on") : Lang.t(settings, "mati", "off"));
         String pad = Ui.connectedGamepadName(this);
         sb.append("\n").append(pad != null
-                ? "Gamepad terhubung: " + pad
-                : "Gamepad: tidak terdeteksi (kontrol touch aktif)");
+                ? Lang.t(settings, "Gamepad terhubung: ", "Gamepad connected: ") + pad
+                : Lang.t(settings, "Gamepad: tidak terdeteksi", "Gamepad: not detected"));
         settingsSummary.setText(sb.toString());
     }
 
@@ -295,22 +285,32 @@ public final class MainActivity extends Activity {
         root.setBackgroundColor(Ui.BG);
         int pad = Ui.dp(this, 18);
         root.setPadding(pad, Ui.dp(this, 14), pad, Ui.dp(this, 6));
-        root.addView(Ui.caption(this,
-                "Slot backup save aktif (memory card). Simpan titik sebelum "
-                        + "cutscene besar buat retest; restore menimpa save aktif, tapi "
-                        + "save aktif otomatis di-backup ke slot auto dulu. "
-                        + "Ekspor/impor zip ada di seksi Lanjutan launcher."));
         for (int i = 1; i <= SaveBackup.SLOT_COUNT; i++) {
             addSlotRow(root, "slot" + i, "Slot " + i);
         }
         addSlotRow(root, SaveBackup.AUTO, "Auto (sebelum restore terakhir)");
+        root.addView(Ui.buttonRow(this,
+                Ui.secondaryButton(this, Lang.t(settings, "Ekspor save (zip)…", "Export save (zip)…"),
+                        v -> { if (backupDialog != null) backupDialog.dismiss(); exportSave(); }),
+                Ui.secondaryButton(this, Lang.t(settings, "Impor save (zip)…", "Import save (zip)…"),
+                        v -> { if (backupDialog != null) backupDialog.dismiss(); importSave(); })));
+        Button replace = Ui.secondaryButton(this,
+                Lang.t(settings, "Ganti ISO…", "Replace ISO…"),
+                v -> { if (backupDialog != null) backupDialog.dismiss(); pickIso(); });
+        replace.setLayoutParams(Ui.matchWidth(this, 8));
+        root.addView(replace);
+        Button delete = Ui.destructiveButton(this,
+                Lang.t(settings, "Hapus data game hasil ekstrak", "Delete extracted game data"),
+                v -> { if (backupDialog != null) backupDialog.dismiss(); confirmDeleteGame(); });
+        delete.setLayoutParams(Ui.matchWidth(this, 4));
+        root.addView(delete);
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.BG);
         scroll.addView(root);
         backupDialog = new AlertDialog.Builder(this)
                 .setTitle("Save & Backup")
                 .setView(scroll)
-                .setNegativeButton("Tutup", null)
+                .setNegativeButton(Lang.t(settings, "Tutup", "Close"), null)
                 .create();
         backupDialog.show();
         sizeDialog(backupDialog);

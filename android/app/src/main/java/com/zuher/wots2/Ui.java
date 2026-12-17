@@ -32,13 +32,13 @@ final class Ui {
     private Ui() {}
 
     // ── Palet ────────────────────────────────────────────────────────────
-    static final int BG = 0xFF101216;
-    static final int SURFACE = 0xFF1A1D24;
-    static final int SURFACE_2 = 0xFF232833;
-    static final int BORDER = 0xFF343B49;
-    static final int GOLD = 0xFFC8A24A;
-    static final int GOLD_BRIGHT = 0xFFE3C276;
-    static final int ON_GOLD = 0xFF1B1508;
+    static final int BG = 0xF2141418;
+    static final int SURFACE = 0xE61C1C22;
+    static final int SURFACE_2 = 0xE626262E;
+    static final int BORDER = 0xFF3A3A42;
+    static final int GOLD = 0xFFC8402E;
+    static final int GOLD_BRIGHT = 0xFFFF7A66;
+    static final int ON_GOLD = 0xFFFFFFFF;
     static final int TEXT = 0xFFF2EFE7;
     static final int MUTED = 0xFFA7ADB9;
     static final int DANGER = 0xFFFF8A7A;
@@ -196,7 +196,7 @@ final class Ui {
     static Button secondaryButton(Context ctx, String text, View.OnClickListener onClick) {
         Button b = baseButton(ctx, text, onClick);
         b.setTextSize(15);
-        b.setMinHeight(dp(ctx, 50));
+        b.setMinHeight(dp(ctx, 52));
         b.setTextColor(new ColorStateList(
                 new int[][]{{-android.R.attr.state_enabled}, {}},
                 new int[]{DISABLED_TEXT, TEXT}));
@@ -208,7 +208,7 @@ final class Ui {
     static Button destructiveButton(Context ctx, String text, View.OnClickListener onClick) {
         Button b = baseButton(ctx, text, onClick);
         b.setTextSize(15);
-        b.setMinHeight(dp(ctx, 50));
+        b.setMinHeight(dp(ctx, 52));
         b.setTextColor(new ColorStateList(
                 new int[][]{{-android.R.attr.state_enabled}, {}},
                 new int[]{DISABLED_TEXT, DANGER}));
@@ -224,6 +224,115 @@ final class Ui {
         b.setTextSize(13);
         b.setMinHeight(dp(ctx, 42));
         return b;
+    }
+
+    /** Tombol ramping panel editor: modern membulat, tidak terlalu besar. */
+    static Button editorButton(Context ctx, String text, boolean red,
+                               View.OnClickListener onClick) {
+        Button b = baseButton(ctx, text, onClick);
+        b.setTextSize(12.5f);
+        b.setMinHeight(dp(ctx, 36));
+        b.setMinimumHeight(dp(ctx, 36));
+        b.setPadding(dp(ctx, 6), dp(ctx, 6), dp(ctx, 6), dp(ctx, 6));
+        b.setTextColor(new ColorStateList(
+                new int[][]{{-android.R.attr.state_enabled}, {}},
+                new int[]{DISABLED_TEXT, TEXT}));
+        b.setBackground(buttonBg(ctx, red ? GOLD : 0xFF3A3A42, 0,
+                DISABLED_BG, 0x22FFFFFF));
+        return b;
+    }
+
+    /**
+     * Panel editor tata letak kecil di tengah atas (mockup final):
+     * dua baris tombol ramping membulat, bukan bar raksasa atas-bawah.
+     * Baris 1 Selesai/Undo/Preset standar/Preset ringkas/Reset;
+     * baris 2 info dipilih + Tampilkan/Ukuran/Global.  Dipakai editor
+     * in-game (GameActivity) dan editor launcher (SettingsDialog).
+     * Pemanggil yang menempatkan panel (tengah atas, lebar ~72%).
+     */
+    static LinearLayout editorPanel(Context ctx, SettingsStore s,
+                                    TouchOverlayView overlay, Runnable onDone) {
+        LinearLayout panel = new LinearLayout(ctx);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackground(rounded(ctx, 0xF018181E, 0x26FFFFFF, 16));
+        panel.setPadding(dp(ctx, 10), dp(ctx, 10), dp(ctx, 10), dp(ctx, 10));
+
+        TextView selected = new TextView(ctx);
+        selected.setTextColor(0xFFD8D5CD);
+        selected.setTextSize(12.5f);
+        selected.setPadding(dp(ctx, 4), 0, dp(ctx, 4), 0);
+        Button toggle = editorButton(ctx, Lang.t(s, "Tampilkan", "Show"), false,
+                v -> overlay.toggleSelectedVisibility());
+        Button undo = editorButton(ctx, "Undo", false, v -> overlay.undoEdit());
+        Runnable refresh = () -> {
+            selected.setText(overlay.selectedLabel());
+            toggle.setText(overlay.selectedShown()
+                    ? Lang.t(s, "Sembunyikan", "Hide")
+                    : Lang.t(s, "Tampilkan", "Show"));
+            toggle.setEnabled(overlay.hasSelection());
+            undo.setEnabled(overlay.canUndo());
+        };
+
+        LinearLayout row1 = new LinearLayout(ctx);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+        Button done = editorButton(ctx, Lang.t(s, "Selesai", "Done"), true,
+                v -> { if (onDone != null) onDone.run(); });
+        Button standard = editorButton(ctx,
+                Lang.t(s, "Preset standar", "Standard preset"), false,
+                v -> { overlay.applyPreset(TouchOverlayView.PRESET_STANDAR); refresh.run(); });
+        Button compact = editorButton(ctx,
+                Lang.t(s, "Preset ringkas", "Compact preset"), false,
+                v -> { overlay.applyPreset(TouchOverlayView.PRESET_RINGKAS); refresh.run(); });
+        Button reset = editorButton(ctx, "Reset", false,
+                v -> { overlay.resetLayoutAll(); refresh.run(); });
+        undo.setOnClickListener(v -> { overlay.undoEdit(); refresh.run(); });
+        for (Button b : new Button[]{done, undo, standard, compact, reset}) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = dp(ctx, 4);
+            lp.rightMargin = dp(ctx, 4);
+            b.setLayoutParams(lp);
+            row1.addView(b);
+        }
+        panel.addView(row1);
+
+        LinearLayout row2 = new LinearLayout(ctx);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams row2Lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        row2Lp.topMargin = dp(ctx, 8);
+        row2.setLayoutParams(row2Lp);
+        selected.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f));
+        row2.addView(selected);
+        toggle.setOnClickListener(v -> {
+            overlay.toggleSelectedVisibility();
+            refresh.run();
+        });
+        Button smaller = editorButton(ctx, Lang.t(s, "Ukuran −", "Size −"), false,
+                v -> { overlay.resizeSelected(-10); refresh.run(); });
+        Button bigger = editorButton(ctx, Lang.t(s, "Ukuran +", "Size +"), false,
+                v -> { overlay.resizeSelected(10); refresh.run(); });
+        Button globalDown = editorButton(ctx, "Global −", false,
+                v -> { overlay.resizeGlobal(-5); refresh.run(); });
+        Button globalUp = editorButton(ctx, "Global +", false,
+                v -> { overlay.resizeGlobal(5); refresh.run(); });
+        for (Button b : new Button[]{toggle, smaller, bigger, globalDown, globalUp}) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = dp(ctx, 4);
+            lp.rightMargin = dp(ctx, 4);
+            b.setLayoutParams(lp);
+            row2.addView(b);
+        }
+        panel.addView(row2);
+
+        overlay.setOnSelectionChanged(refresh);
+        refresh.run();
+        return panel;
     }
 
     private static Button baseButton(Context ctx, String text, View.OnClickListener onClick) {
@@ -288,7 +397,8 @@ final class Ui {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setLayoutParams(matchWidth(ctx, 4));
-        row.setPadding(0, dp(ctx, 6), 0, dp(ctx, 6));
+        row.setPadding(0, dp(ctx, 10), 0, dp(ctx, 10));
+        row.setMinimumHeight(dp(ctx, 48));
 
         LinearLayout texts = new LinearLayout(ctx);
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -323,7 +433,7 @@ final class Ui {
                 new int[]{GOLD_BRIGHT, 0xFFC9CDD6});
         ColorStateList track = new ColorStateList(
                 new int[][]{{android.R.attr.state_checked}, {}},
-                new int[]{0xFF6E5A2C, 0xFF3A404D});
+                new int[]{0xFF8E2B1F, 0xFF3A404D});
         sw.setThumbTintList(thumb);
         sw.setTrackTintList(track);
         row.addView(sw);

@@ -54,7 +54,8 @@ public final class TouchOverlayView extends View {
     private static final int TYPE_STICK_L = 1;
     private static final int TYPE_STICK_R = 2;
     private static final int TYPE_DPAD = 3;
-    private static final int TYPE_SWIPE = 4;  // ghost di editor; di play = area swipe
+    private static final int TYPE_SWIPE = 4;
+    private static final int TYPE_GEAR = 5;  // Beta 7: gear matching PS2, bisa digeser/disembunyikan  // ghost di editor; di play = area swipe
 
     private static final int KIND_BUTTON = 0;  // bisa rollover/slide
     private static final int KIND_FIXED = 1;   // stick/dpad terikat jari
@@ -110,6 +111,8 @@ public final class TouchOverlayView extends View {
     private boolean editMode;
     private boolean autoHidden;   // gamepad terhubung + hideTouchOnPad (dari GameActivity)
     private Runnable selectionListener;
+    private Runnable gearCallback;
+    private int previewOpacity = -1;
 
     // Editor state
     private Control selected;
@@ -163,6 +166,7 @@ public final class TouchOverlayView extends View {
 
     /** Default awal dari mode lama, sebelum user mengatur per tombol. */
     private boolean defaultShown(Control c) {
+        if (c.type == TYPE_GEAR) return settings.gearVisible;
         switch (c.type) {
             case TYPE_STICK_L: return settings.leftMode != SettingsStore.LEFT_DPAD;
             case TYPE_DPAD: return settings.leftMode == SettingsStore.LEFT_DPAD;
@@ -180,8 +184,8 @@ public final class TouchOverlayView extends View {
         // Shoulders (gear button sits in the very top-right corner, above R2).
         add("l2", "L2", TYPE_BUTTON, B_L2, 0.055f, 0.10f, 26, true);
         add("l1", "L1", TYPE_BUTTON, B_L1, 0.055f, 0.22f, 30, false);
-        add("r2", "R2", TYPE_BUTTON, B_R2, 0.945f, 0.20f, 26, true);
-        add("r1", "R1", TYPE_BUTTON, B_R1, 0.945f, 0.32f, 30, false);
+        add("r2", "R2", TYPE_BUTTON, B_R2, 0.945f, 0.17f, 26, true);
+        add("r1", "R1", TYPE_BUTTON, B_R1, 0.945f, 0.29f, 30, false);
         // Start / Select top-centre.
         add("select", "SELECT", TYPE_BUTTON, B_SELECT, 0.435f, 0.09f, 24, true);
         add("start", "START", TYPE_BUTTON, B_START, 0.565f, 0.09f, 24, false);
@@ -198,10 +202,11 @@ public final class TouchOverlayView extends View {
         boolean dpadMode = settings.leftMode == SettingsStore.LEFT_DPAD;
         add("dpad", "+", TYPE_DPAD, 0,
                 dpadMode ? 0.13f : 0.115f, dpadMode ? 0.70f : 0.40f, 52, false);
-        add("lstick", "", TYPE_STICK_L, 0, 0.13f, 0.72f, 58, false);
+        add("lstick", "", TYPE_STICK_L, 0, 0.13f, 0.72f, 64, false);
         // Kanan: stick kanan + swipe (ghost SWIPE hanya terlihat di editor).
-        add("rstick", "", TYPE_STICK_R, 0, 0.705f, 0.79f, 50, false);
+        add("rstick", "", TYPE_STICK_R, 0, 0.705f, 0.79f, 58, false);
         add("swipe", "SWIPE", TYPE_SWIPE, 0, 0.60f, 0.42f, 30, false);
+        add("gear", "⚙", TYPE_GEAR, 0, 0.972f, 0.055f, 19, false);
         add("l3", "L3", TYPE_BUTTON, B_L3, 0.255f, 0.90f, 22, true);
         add("r3", "R3", TYPE_BUTTON, B_R3, 0.60f, 0.90f, 22, true);
         selected = selectedId != null ? byId(selectedId) : null;
@@ -231,6 +236,7 @@ public final class TouchOverlayView extends View {
                 e = putVis(e, id, settings.extraButtons);
             lastExtraButtons = settings.extraButtons;
         }
+        e = putVis(e, "gear", settings.gearVisible);
         if (e != null) e.commit();
         buildControls();
         pointers.clear();
@@ -273,6 +279,12 @@ public final class TouchOverlayView extends View {
         return autoHidden && !editMode;
     }
 
+    public void setGearCallback(Runnable cb) { gearCallback = cb; }
+    /** Preview transparansi langsung dari slider submenu. */
+    public void setOpacityPreview(int opacity) {
+        previewOpacity = opacity;
+        invalidate();
+    }
     public void setOnSelectionChanged(Runnable listener) {
         selectionListener = listener;
     }
@@ -284,11 +296,15 @@ public final class TouchOverlayView extends View {
     // ---- API edit bar (GameActivity) ----
 
     public String selectedLabel() {
-        if (selected == null) return "Tidak ada tombol dipilih";
+        if (selected == null)
+            return Lang.t(settings, "Tidak ada tombol dipilih", "No button selected");
         String name = selected.label.isEmpty()
-                ? (selected.type == TYPE_STICK_L ? "Stick kiri" : "Stick kanan")
+                ? (selected.type == TYPE_STICK_L
+                        ? Lang.t(settings, "Stick kiri", "Left stick")
+                        : Lang.t(settings, "Stick kanan", "Right stick"))
                 : selected.label;
-        return "Dipilih: " + name + (selected.shown ? "" : " (sembunyi)")
+        return Lang.t(settings, "Dipilih: ", "Selected: ") + name
+                + (selected.shown ? "" : Lang.t(settings, " (sembunyi)", " (hidden)"))
                 + " • " + selected.scalePct + "%";
     }
 
@@ -305,6 +321,10 @@ public final class TouchOverlayView extends View {
         undoSnapshot = snapshot();
         selected.shown = !selected.shown;
         prefs.edit().putBoolean("touchvis_" + selected.id, selected.shown).commit();
+        if (selected.type == TYPE_GEAR) {
+            settings.gearVisible = selected.shown;
+            settings.save();
+        }
         pointers.clear();
         sendState();
         notifySelection();
@@ -322,6 +342,16 @@ public final class TouchOverlayView extends View {
         invalidate();
     }
 
+    /** Ukuran global semua tombol (settings.touchScale, persen). */
+    public void resizeGlobal(int deltaPct) {
+        int next = clampInt(settings.touchScale + deltaPct, 70, 160);
+        if (next == settings.touchScale) return;
+        settings.touchScale = next;
+        settings.save();
+        notifySelection();
+        invalidate();
+    }
+
     public boolean canUndo() {
         return undoSnapshot != null;
     }
@@ -334,9 +364,18 @@ public final class TouchOverlayView extends View {
         invalidate();
     }
 
-    /** Preset: standar = semua kontrol utama tampil; ringkas = seperlunya saja. */
+    /**
+     * Preset standar = tata letak screenshot gameplay user persis:
+     * L2 tepat di bawah indikator FPS, L1 di bawahnya, SELECT/START
+     * tengah atas, R2/R1 kanan atas, stick besar, L3/R3, face kanan;
+     * D-pad/L1+R1/SWIPE sembunyi.  Ringkas = seperlunya saja.
+     */
     public void applyPreset(int preset) {
         undoSnapshot = snapshot();
+        if (preset == PRESET_STANDAR) {
+            settings.touchScale = 115;  // proporsi screenshot user
+            settings.save();
+        }
         SharedPreferences.Editor e = prefs.edit();
         for (Control c : controls) {
             float px = "dpad".equals(c.id) ? 0.115f : c.defX;
@@ -357,6 +396,7 @@ public final class TouchOverlayView extends View {
     }
 
     private boolean presetShown(int preset, Control c) {
+        if (c.type == TYPE_GEAR) return settings.gearVisible;
         if (preset == PRESET_RINGKAS) {
             switch (c.id) {
                 case "lstick": case "swipe": case "l1": case "r1": case "start":
@@ -366,25 +406,15 @@ public final class TouchOverlayView extends View {
                     return false;
             }
         }
-        // Standar: D-Pad + stick kiri bersamaan, stick kanan (swipe mati),
-        // extra tampil, combo tetap sembunyi.
-        return !"combo_l1r1".equals(c.id) && c.type != TYPE_SWIPE;
+        // Standar (screenshot user): stick kiri/kanan besar, extra tampil;
+        // D-pad, combo L1+R1, dan SWIPE sembunyi (garis putus di editor).
+        return !"combo_l1r1".equals(c.id) && c.type != TYPE_SWIPE
+                && c.type != TYPE_DPAD;
     }
 
-    /** Reset posisi + visibilitas + ukuran per tombol ke default mode lama. */
+    /** Reset = preset Standar persis (posisi, visibilitas, ukuran). */
     public void resetLayoutAll() {
-        undoSnapshot = snapshot();
-        settings.resetLayout();
-        SharedPreferences.Editor e = prefs.edit();
-        for (String k : prefs.getAll().keySet()) {
-            if (k.startsWith("touchvis_") || k.startsWith("touchscale_")) e.remove(k);
-        }
-        e.commit();
-        buildControls();
-        pointers.clear();
-        sendState();
-        notifySelection();
-        invalidate();
+        applyPreset(PRESET_STANDAR);
     }
 
     private Snapshot snapshot() {
@@ -503,12 +533,14 @@ public final class TouchOverlayView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (overlayHidden()) return;
-        int alpha = (int) (255 * settings.opacity / 100f);
+        int alpha = (int) (255 * (previewOpacity >= 0 ? previewOpacity
+                : settings.opacity) / 100f);
+        boolean controlsHidden = overlayHidden() || !settings.touchEnabled;
         for (int ci = 0; ci < controls.size(); ci++) {
             Control c = controls.get(ci);
             boolean ghost = editMode && !c.shown;
             if (!c.shown && !editMode) continue;
+            if (controlsHidden && !editMode && c.type != TYPE_GEAR) continue;
             if (c.type == TYPE_SWIPE && !editMode) continue;  // swipe tak digambar saat main
             float r = radiusPx(c);
             float cx = c.x, cy = c.y;
@@ -525,6 +557,8 @@ public final class TouchOverlayView extends View {
                 drawDpad(canvas, c, holder, cx, cy, r, alpha, ghost);
             } else if (c.type == TYPE_SWIPE) {
                 drawSwipeGhost(canvas, cx, cy, r, alpha, ghost);
+            } else if (c.type == TYPE_GEAR) {
+                drawGearButton(canvas, c, cx, cy, r, alpha, ghost);
             } else if (isShoulder(c.id) || isSmallPill(c.id)) {
                 drawPillButton(canvas, c, cx, cy, r, alpha, ghost);
             } else {
@@ -558,6 +592,9 @@ public final class TouchOverlayView extends View {
         if (c.type == TYPE_DPAD) {
             dpadPath(cx, cy, r + grow);
             canvas.drawPath(shapePath, stroke);
+        } else if (c.type == TYPE_GEAR) {
+            shapeRect.set(cx - r - grow, cy - r - grow, cx + r + grow, cy + r + grow);
+            canvas.drawRoundRect(shapeRect, dp(11) + grow, dp(11) + grow, stroke);
         } else if (isShoulder(c.id) || isSmallPill(c.id)) {
             float hw = pillHalfW(c, r) + grow, hh = pillHalfH(c, r) + grow;
             float px = pillCentreX(cx, pillHalfW(c, r));
@@ -574,7 +611,7 @@ public final class TouchOverlayView extends View {
      * Bentuk digambar lewat callback kecil per jenis (circle/pill/path).
      */
     private void baseFill(boolean pressed, boolean ghost, int alpha) {
-        int a = ghost ? 42 : (pressed ? Math.min(255, alpha + 78) : alpha);
+        int a = ghost ? 42 : (pressed ? Math.min(255, alpha + 78 * alpha / 255) : alpha);
         fill.setColor(pressed && !ghost
                 ? Color.argb(a, 74, 80, 98)
                 : Color.argb(a, 18, 20, 28));
@@ -584,7 +621,7 @@ public final class TouchOverlayView extends View {
         if (ghost) {
             stroke.setColor(Color.argb(170, 230, 110, 110));
         } else if (pressed && accent != 0) {
-            stroke.setColor(withAlpha(accent, Math.min(255, alpha + 130)));
+            stroke.setColor(withAlpha(accent, Math.min(255, alpha + 130 * alpha / 255)));
         } else {
             stroke.setColor(Color.argb(
                     Math.min(255, alpha + (pressed ? 115 : 72)), 235, 238, 245));
@@ -592,31 +629,50 @@ public final class TouchOverlayView extends View {
         stroke.setStrokeWidth(dp(pressed ? 2.2f : 1.5f));
     }
 
+    /** Beta 8: gear kotak membulat kecil di pojok, transparan rapi.
+     *  Sembunyi berarti tidak digambar sama sekali (onDraw melewati
+     *  kontrol !shown di luar editor); alpha mengikuti slider. */
+    private void drawGearButton(Canvas canvas, Control c, float cx, float cy,
+                                float r, int alpha, boolean ghost) {
+        float rad = Math.min(dp(11), r * 0.58f);
+        shapeRect.set(cx - r, cy - r + dp(1.5f), cx + r, cy + r + dp(1.5f));
+        fill.setColor(Color.argb(ghost ? 0 : 60 * alpha / 255, 0, 0, 0));
+        canvas.drawRoundRect(shapeRect, rad, rad, fill);
+        baseFill(c.pressed, ghost, alpha);
+        shapeRect.set(cx - r, cy - r, cx + r, cy + r);
+        canvas.drawRoundRect(shapeRect, rad, rad, fill);
+        rimStroke(c.pressed, ghost, alpha, 0);
+        canvas.drawRoundRect(shapeRect, rad, rad, stroke);
+        int textAlpha = ghost ? 130 : Math.min(255, alpha + 115 * alpha / 255);
+        drawLabel(canvas, c.label, cx, cy,
+                Color.argb(textAlpha, 255, 255, 255), r * 0.95f);
+    }
+
     private void drawRoundButton(Canvas canvas, Control c, float cx, float cy,
                                  float r, int alpha, boolean ghost) {
         int accent = faceColor(c.id);
         boolean pressed = c.pressed;
         // Bayangan + isi + kilau atas + rim.
-        fill.setColor(Color.argb(ghost ? 0 : 70, 0, 0, 0));
+        fill.setColor(Color.argb(ghost ? 0 : 70 * alpha / 255, 0, 0, 0));
         canvas.drawCircle(cx, cy + dp(1.5f), r, fill);
         baseFill(pressed, ghost, alpha);
         canvas.drawCircle(cx, cy, r, fill);
         if (pressed && accent != 0 && !ghost) {  // semburat warna ikon saat ditekan
-            fill.setColor(withAlpha(accent, Math.min(120, alpha / 2 + 34)));
+            fill.setColor(withAlpha(accent, Math.min(120, alpha / 2 + 34 * alpha / 255)));
             canvas.drawCircle(cx, cy, r * 0.94f, fill);
         }
-        fill.setColor(Color.argb(ghost ? 0 : (pressed ? 52 : 34), 255, 255, 255));
+        fill.setColor(Color.argb(ghost ? 0 : (pressed ? 52 : 34) * alpha / 255, 255, 255, 255));
         canvas.drawCircle(cx, cy - r * 0.34f, r * 0.60f, fill);
         rimStroke(pressed, ghost, alpha, accent);
         canvas.drawCircle(cx, cy, r, stroke);
-        stroke.setColor(Color.argb(ghost ? 60 : Math.min(255, alpha + 30),
+        stroke.setColor(Color.argb(ghost ? 60 : Math.min(255, alpha + 30 * alpha / 255),
                 255, 255, 255));
         stroke.setStrokeWidth(dp(1));
         canvas.drawCircle(cx, cy, r * 0.86f, stroke);  // cincin dalam halus
         if (accent != 0) {
             drawFaceIcon(canvas, c.id, cx, cy, r, alpha, ghost, pressed);
         } else {  // L3 / R3
-            int textAlpha = ghost ? 130 : Math.min(255, alpha + 115);
+            int textAlpha = ghost ? 130 : Math.min(255, alpha + 115 * alpha / 255);
             drawLabel(canvas, c.label, cx, cy,
                     Color.argb(textAlpha, 255, 255, 255), r * 0.62f);
         }
@@ -664,14 +720,14 @@ public final class TouchOverlayView extends View {
         boolean pressed = c.pressed;
         float hw = pillHalfW(c, r), hh = pillHalfH(c, r);
         float px = pillCentreX(cx, hw);
-        fill.setColor(Color.argb(ghost ? 0 : 70, 0, 0, 0));
+        fill.setColor(Color.argb(ghost ? 0 : 70 * alpha / 255, 0, 0, 0));
         shapeRect.set(px - hw, cy - hh + dp(1.5f), px + hw, cy + hh + dp(1.5f));
         canvas.drawRoundRect(shapeRect, hh, hh, fill);
         baseFill(pressed, ghost, alpha);
         shapeRect.set(px - hw, cy - hh, px + hw, cy + hh);
         canvas.drawRoundRect(shapeRect, hh, hh, fill);
         // Kilau garis atas pill.
-        stroke.setColor(Color.argb(ghost ? 0 : (pressed ? 90 : 55), 255, 255, 255));
+        stroke.setColor(Color.argb(ghost ? 0 : (pressed ? 90 : 55) * alpha / 255, 255, 255, 255));
         stroke.setStrokeWidth(dp(1.2f));
         canvas.drawLine(px - hw + hh * 0.9f, cy - hh + dp(2.5f),
                 px + hw - hh * 0.9f, cy - hh + dp(2.5f), stroke);
@@ -721,7 +777,7 @@ public final class TouchOverlayView extends View {
         fill.setColor(Color.argb(ghost ? 26 : Math.min(70, alpha / 3), 18, 20, 28));
         canvas.drawCircle(cx, cy, r, fill);
         // Bayangan + badan salib (stroke tebal sewarna = sudut membulat).
-        fill.setColor(Color.argb(ghost ? 0 : 70, 0, 0, 0));
+        fill.setColor(Color.argb(ghost ? 0 : 70 * alpha / 255, 0, 0, 0));
         dpadPath(cx, cy + dp(1.5f), r);
         canvas.drawPath(shapePath, fill);
         baseFill(any, ghost, alpha);
@@ -732,7 +788,7 @@ public final class TouchOverlayView extends View {
         canvas.drawPath(shapePath, stroke);
         // Sorotan lengan yang ditekan.
         if (any) {
-            fill.setColor(Color.argb(Math.min(150, alpha + 40), 255, 255, 255));
+            fill.setColor(Color.argb(Math.min(150, alpha + 40 * alpha / 255), 255, 255, 255));
             float a = r * 0.34f, e = r * 0.98f;
             if (up) { shapeRect.set(cx - a, cy - e, cx + a, cy - a * 0.4f);
                 canvas.drawRoundRect(shapeRect, dp(4), dp(4), fill); }
@@ -748,10 +804,10 @@ public final class TouchOverlayView extends View {
         dpadPath(cx, cy, r);
         canvas.drawPath(shapePath, stroke);
         // Poros tengah + chevron arah di tiap ujung lengan.
-        fill.setColor(Color.argb(ghost ? 60 : Math.min(255, alpha + 50),
+        fill.setColor(Color.argb(ghost ? 60 : Math.min(255, alpha + 50 * alpha / 255),
                 90, 96, 112));
         canvas.drawCircle(cx, cy, r * 0.17f, fill);
-        stroke.setColor(Color.argb(ghost ? 80 : Math.min(255, alpha + 60),
+        stroke.setColor(Color.argb(ghost ? 80 : Math.min(255, alpha + 60 * alpha / 255),
                 235, 238, 245));
         stroke.setStrokeWidth(dp(1.2f));
         canvas.drawCircle(cx, cy, r * 0.17f, stroke);
@@ -800,20 +856,20 @@ public final class TouchOverlayView extends View {
     private void drawStick(Canvas canvas, Control c, Pointer holder,
                            float cx, float cy, float r, int alpha,
                            boolean ghost, boolean active) {
-        fill.setColor(Color.argb(ghost ? 0 : 70, 0, 0, 0));
+        fill.setColor(Color.argb(ghost ? 0 : 70 * alpha / 255, 0, 0, 0));
         canvas.drawCircle(cx, cy + dp(1.5f), r, fill);
         // Dasar ring lebih samar dari tombol agar knob yang menonjol.
-        int baseA = ghost ? 42 : (active ? Math.min(255, alpha + 46) : (int) (alpha * 0.82f));
+        int baseA = ghost ? 42 : (active ? Math.min(255, alpha + 46 * alpha / 255) : (int) (alpha * 0.82f));
         fill.setColor(Color.argb(baseA, 18, 20, 28));
         canvas.drawCircle(cx, cy, r, fill);
         rimStroke(active, ghost, alpha, 0);
         canvas.drawCircle(cx, cy, r, stroke);
-        stroke.setColor(Color.argb(ghost ? 60 : Math.min(255, alpha + 26),
+        stroke.setColor(Color.argb(ghost ? 60 : Math.min(255, alpha + 26 * alpha / 255),
                 255, 255, 255));
         stroke.setStrokeWidth(dp(1));
         canvas.drawCircle(cx, cy, r * 0.80f, stroke);  // ring dalam
         // Titik penanda empat arah pada ring.
-        fill.setColor(Color.argb(ghost ? 80 : Math.min(255, alpha + 70),
+        fill.setColor(Color.argb(ghost ? 80 : Math.min(255, alpha + 70 * alpha / 255),
                 235, 238, 245));
         float dot = Math.max(dp(1.6f), r * 0.045f), ring = r * 0.90f;
         canvas.drawCircle(cx, cy - ring, dot, fill);
@@ -830,27 +886,27 @@ public final class TouchOverlayView extends View {
             ky = cy + v[1] * gain * r * 0.50f;
         }
         float kr = r * 0.42f;
-        fill.setColor(Color.argb(ghost ? 0 : 90, 0, 0, 0));
+        fill.setColor(Color.argb(ghost ? 0 : 90 * alpha / 255, 0, 0, 0));
         canvas.drawCircle(kx, ky + dp(2), kr, fill);
         int knobA = ghost ? 60 : Math.min(255, alpha + (active ? 92 : 58));
         fill.setColor(active && !ghost
                 ? Color.argb(knobA, 104, 112, 132)
                 : Color.argb(knobA, 66, 72, 88));
         canvas.drawCircle(kx, ky, kr, fill);
-        fill.setColor(Color.argb(ghost ? 0 : (active ? 66 : 44), 255, 255, 255));
+        fill.setColor(Color.argb(ghost ? 0 : (active ? 66 : 44) * alpha / 255, 255, 255, 255));
         canvas.drawCircle(kx - kr * 0.30f, ky - kr * 0.34f, kr * 0.52f, fill);
         rimStroke(active, ghost, alpha, 0);
         canvas.drawCircle(kx, ky, kr, stroke);
         // Cekungan tengah knob.
-        fill.setColor(Color.argb(ghost ? 50 : Math.min(255, alpha + 40),
+        fill.setColor(Color.argb(ghost ? 50 : Math.min(255, alpha + 40 * alpha / 255),
                 34, 38, 48));
         canvas.drawCircle(kx, ky, kr * 0.34f, fill);
-        stroke.setColor(Color.argb(ghost ? 60 : Math.min(255, alpha + 44),
+        stroke.setColor(Color.argb(ghost ? 60 : Math.min(255, alpha + 44 * alpha / 255),
                 255, 255, 255));
         stroke.setStrokeWidth(dp(1));
         canvas.drawCircle(kx, ky, kr * 0.34f, stroke);
         if (editMode) {
-            int textAlpha = ghost ? 130 : Math.min(255, alpha + 80);
+            int textAlpha = ghost ? 130 : Math.min(255, alpha + 80 * alpha / 255);
             drawLabel(canvas, c.type == TYPE_STICK_L ? "L" : "R",
                     cx, cy - r - dp(9), Color.argb(textAlpha, 255, 255, 255), dp(11));
         }
@@ -865,7 +921,7 @@ public final class TouchOverlayView extends View {
         rimStroke(false, ghost, alpha, 0);
         canvas.drawCircle(cx, cy, r, stroke);
         stroke.setPathEffect(null);
-        int textAlpha = ghost ? 130 : Math.min(255, alpha + 100);
+        int textAlpha = ghost ? 130 : Math.min(255, alpha + 100 * alpha / 255);
         drawLabel(canvas, "SWIPE", cx, cy - dp(6),
                 Color.argb(textAlpha, 255, 255, 255), dp(10));
         icon.setColor(Color.argb(textAlpha, 255, 255, 255));
@@ -1033,7 +1089,19 @@ public final class TouchOverlayView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
-        if (overlayHidden()) return false;  // teruskan ke surface game
+        if (!editMode && (overlayHidden() || !settings.touchEnabled)) {
+            // Gear tetap bisa ditap walau tombol layar mati/sembunyi.
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                Control g = byId("gear");
+                if (g != null && g.shown && settings.gearVisible
+                        && Math.hypot(ev.getX() - g.x, ev.getY() - g.y)
+                                <= Math.max(radiusPx(g), dp(24)) * 1.25f) {
+                    if (gearCallback != null) gearCallback.run();
+                    return true;
+                }
+            }
+            return false;  // teruskan ke surface game
+        }
         int action = ev.getActionMasked();
         int index = ev.getActionIndex();
         int id = ev.getPointerId(index);
@@ -1045,6 +1113,10 @@ public final class TouchOverlayView extends View {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
                 Control c = controlAt(x, y, false);
+                if (c != null && c.type == TYPE_GEAR) {
+                    if (gearCallback != null) gearCallback.run();
+                    return true;
+                }
                 Pointer p = new Pointer();
                 p.curX = x; p.curY = y;
                 if (c != null && holderOf(c) == null) {

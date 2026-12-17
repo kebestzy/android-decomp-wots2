@@ -566,7 +566,7 @@ struct TexBudget {
 };
 TexBudget s_texBudget;
 constexpr size_t kTexSmallPixels = 16384;
-constexpr size_t kTexBudgetBytes = 1536u << 10;  // Beta 6: 2MB->1.5MB
+constexpr size_t kTexBudgetBytes = 768u << 10;  // Beta 7: 1.5MB->768KB
 
 double tex_now_ms() {
     using namespace std::chrono;
@@ -579,7 +579,7 @@ bool tex_budget_enabled() {
 double tex_budget_ms() {
     static const double ms = [] {
         const char* e = getenv("WOTS2_TEX_BUDGET_MS");
-        const double v = e ? atof(e) : 4.0;  // Beta 6: 6ms->4ms
+        const double v = e ? atof(e) : 2.5;  // Beta 7: 4ms->2.5ms
         return v < 1.0 ? 1.0 : v > 33.0 ? 33.0 : v;
     }();
     return ms;
@@ -606,7 +606,7 @@ bool tex_should_defer(size_t pixels) {
         if (pixels <= 4096)
             return false;
         tex_budget_frame();
-        return s_texBudget.spentMs >= 2.0 * tex_budget_ms();
+        return s_texBudget.spentMs >= tex_budget_ms();  // Beta 7: mid-size ikut antre lebih awal
     }
     tex_budget_frame();
     while (!s_pending.empty() && !hal::gs::texture_pending(s_pending.front().tex))

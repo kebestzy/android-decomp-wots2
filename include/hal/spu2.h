@@ -12,6 +12,9 @@ void shutdown();
 // Master volume 0..1 (the settings menu; WOTS2_VOLUME sets the start).  Safe
 // to call from another thread: one float, read by the audio callback.
 void set_master_volume(float v);
+// Pause/resume the whole audio device (settings pause): streams and
+// one-shots stand still, nothing advances or is lost. Thread-safe.
+void set_paused(bool paused);
 
 // Voice control (mirrors SPU2 register interface)
 void key_on(u32 voice_mask);

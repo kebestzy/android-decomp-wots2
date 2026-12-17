@@ -3,12 +3,15 @@ package com.zuher.wots2;
 import android.content.Context;
 import android.graphics.Color;
 import android.hardware.input.InputManager;
+import android.app.AlertDialog;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Process;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -38,9 +41,6 @@ public final class GameActivity extends SDLActivity {
     private TouchOverlayView overlay;
     private TextView fpsText;
     private LinearLayout editBar;
-    private TextView selectedText;
-    private Button toggleVisButton;
-    private Button undoButton;
     private final Handler handler = new Handler(Looper.getMainLooper());
     // Satu Runnable untuk rantai updateFps: dulu this::updateFps membuat
     // objek baru tiap post dan onPause tidak membatalkannya, jadi rantai
@@ -52,6 +52,9 @@ public final class GameActivity extends SDLActivity {
     private boolean fpsRunning;
     private final StringBuilder fpsBuilder = new StringBuilder(24);
     private String lastFpsText = "";
+    private AlertDialog settingsDialog;
+    private boolean pauseHeld;  // 1.0: native pause sedang diminta dari sini
+    private Object backCallback;  // OnBackInvokedCallback (API 33+), refleksi agar minSdk 24 aman
 
     private InputManager inputManager;
     private boolean padConnected;
@@ -109,36 +112,21 @@ public final class GameActivity extends SDLActivity {
                 RelativeLayout.LayoutParams.MATCH_PARENT,
                 RelativeLayout.LayoutParams.MATCH_PARENT));
 
-        // Gear, top-right corner, above everything (touch controls included).
-        // Tetap bisa ditap walau overlay auto-hide karena gamepad.
-        Button gear = new Button(this);
-        gear.setText("⚙");
-        gear.setTextSize(20);
-        gear.setTextColor(Color.WHITE);
-        gear.setBackgroundColor(Color.argb(120, 20, 22, 28));
-        RelativeLayout.LayoutParams gearLp = new RelativeLayout.LayoutParams(dp(52), dp(52));
-        gearLp.addRule(RelativeLayout.ALIGN_PARENT_TOP);
-        gearLp.addRule(RelativeLayout.ALIGN_PARENT_RIGHT);
-        gearLp.topMargin = dp(6);
-        gearLp.rightMargin = dp(6);
-        gear.setLayoutParams(gearLp);
-        gear.setOnClickListener(v -> showSettings());
-        gear.setOnLongClickListener(v -> {
-            // Override manual auto-hide: paksa tampil / kembali otomatis.
+        // Beta 7: gear adalah kontrol overlay (matching PS2, bisa
+        // digeser/disembunyikan di editor/submenu). Sembunyi = Back.
+        overlay.setGearCallback(this::showSettings);
+        overlay.setOnLongClickListener(v -> {
             manualShowOverride = !manualShowOverride;
-            Toast.makeText(this, manualShowOverride
-                    ? "Kontrol sentuh ditampilkan (override manual)"
-                    : "Kontrol sentuh otomatis lagi", Toast.LENGTH_SHORT).show();
             applyPadVisibility();
             return true;
         });
-        mLayout.addView(gear);
 
         fpsText = new TextView(this);
-        fpsText.setTextColor(Color.argb(220, 140, 255, 140));
+        fpsText.setTextColor(Color.argb(235, 255, 255, 255));
         fpsText.setTextSize(13);
-        fpsText.setBackgroundColor(Color.argb(110, 0, 0, 0));
-        fpsText.setPadding(dp(6), dp(2), dp(6), dp(2));
+        fpsText.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        fpsText.setBackground(Ui.rounded(this, 0x8C121216, 0x59FFFFFF, 9));
+        fpsText.setPadding(dp(9), dp(4), dp(9), dp(4));
         RelativeLayout.LayoutParams fpsLp = new RelativeLayout.LayoutParams(
                 RelativeLayout.LayoutParams.WRAP_CONTENT,
                 RelativeLayout.LayoutParams.WRAP_CONTENT);
@@ -158,106 +146,145 @@ public final class GameActivity extends SDLActivity {
         if (inputManager != null)
             inputManager.registerInputDeviceListener(padListener, handler);
         refreshPadState(false, true);
+        registerBackGesture();
+    }
+
+    /**
+     * Beta 8: swipe Back (gesture tepi layar) tidak membuka pengaturan di
+     * Beta 7. Jalur lama onBackPressed tidak cukup: view SDL yang fokus
+     * menelan KEYCODE_BACK sebagai key event native, dan gesture modern
+     * (MIUI/Android 13) lewat OnBackInvokedCallback. Tangkap tiga jalur:
+     * callback gesture, dispatchKeyEvent, dan onBackPressed lama.
+     */
+    /** Catat jalur Back ke logcat + wots2.log; tidak pernah melempar. */
+    private void logBack(String msg, Throwable t) {
+        try {
+            if (t != null) android.util.Log.e("WOTS2", "[back] " + msg, t);
+            else android.util.Log.i("WOTS2", "[back] " + msg);
+        } catch (Throwable ignored) {}
+        try {
+            java.io.FileWriter w = new java.io.FileWriter(
+                    new File(getFilesDir(), "wots2.log"), true);
+            w.write("[back] " + msg
+                    + (t != null ? " : " + t.getClass().getName()
+                            + " " + t.getMessage() : "") + "\n");
+            w.close();
+        } catch (Throwable ignored) {}
+    }
+
+    private void registerBackGesture() {
+        if (Build.VERSION.SDK_INT < 33) {
+            logBack("sdk<33, gesture callback dilewati", null);
+            return;
+        }
+        try {
+            // Beta 8.1: kelas nyata BackGesture, bukan Proxy. Refleksi
+            // hanya untuk memuat kelas app ini di SDK >= 33.
+            Class<?> cls = Class.forName("com.zuher.wots2.BackGesture");
+            backCallback = cls.getDeclaredMethod("register",
+                    android.app.Activity.class, Runnable.class)
+                    .invoke(null, this, (Runnable) this::handleBack);
+            logBack("gesture callback terdaftar", null);
+        } catch (Throwable t) {
+            // Throwable, bukan Exception: kegagalan kelas/API di Android
+            // bisa berupa Error dan tidak boleh menjatuhkan Play.
+            backCallback = null;
+            logBack("gesture callback gagal, fallback dispatchKeyEvent", t);
+        }
+    }
+
+    private void unregisterBackGesture() {
+        if (backCallback == null || Build.VERSION.SDK_INT < 33) return;
+        try {
+            Class<?> cls = Class.forName("com.zuher.wots2.BackGesture");
+            cls.getDeclaredMethod("unregister", android.app.Activity.class, Object.class)
+                    .invoke(null, this, backCallback);
+        } catch (Throwable t) {
+            logBack("unregister gesture gagal", t);
+        }
+        backCallback = null;
+    }
+
+    /** Back di mana pun: tutup panel bila terbuka, selain itu buka pengaturan. */
+    private void handleBack() {
+        logBack("handleBack terpanggil", null);
+        try {
+            if (settingsDialog != null && settingsDialog.isShowing()) {
+                settingsDialog.dismiss();
+            } else if (overlay != null && overlay.isEditMode()) {
+                setEditMode(false);
+            } else {
+                showSettings();
+            }
+        } catch (Throwable t) {
+            logBack("handleBack gagal", t);
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        try {
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                int src = event.getSource();
+                boolean pad = (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                        || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                        || (src & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
+                if (!pad) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) handleBack();
+                    return true;  // jangan sampai SDL menelannya sebagai key native
+                }
+            }
+        } catch (Throwable t) {
+            logBack("dispatchKeyEvent gagal, fallback super", t);
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     private void buildEditBar() {
-        // Edit-layout bar (hidden until settings -> Edit posisi tombol).
-        editBar = new LinearLayout(this);
-        editBar.setOrientation(LinearLayout.VERTICAL);
-        editBar.setGravity(Gravity.CENTER);
-        editBar.setBackgroundColor(Color.argb(200, 16, 18, 22));
-        editBar.setPadding(dp(6), dp(4), dp(6), dp(4));
-
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        row1.setGravity(Gravity.CENTER);
-        row1.addView(editButton("Selesai", v -> setEditMode(false)));
-        undoButton = editButton("Undo", v -> {
-            overlay.undoEdit();
-            updateEditBar();
-        });
-        row1.addView(undoButton);
-        row1.addView(editButton("Preset standar", v -> {
-            overlay.applyPreset(TouchOverlayView.PRESET_STANDAR);
-            updateEditBar();
-        }));
-        row1.addView(editButton("Preset ringkas", v -> {
-            overlay.applyPreset(TouchOverlayView.PRESET_RINGKAS);
-            updateEditBar();
-        }));
-        row1.addView(editButton("Reset", v -> {
-            overlay.resetLayoutAll();
-            updateEditBar();
-        }));
-        editBar.addView(row1);
-
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.setGravity(Gravity.CENTER);
-        selectedText = new TextView(this);
-        selectedText.setTextColor(Color.WHITE);
-        selectedText.setTextSize(13);
-        selectedText.setPadding(dp(8), 0, dp(8), 0);
-        row2.addView(selectedText);
-        toggleVisButton = editButton("Sembunyikan", v -> {
-            overlay.toggleSelectedVisibility();
-            updateEditBar();
-        });
-        row2.addView(toggleVisButton);
-        row2.addView(editButton("Ukuran −", v -> {
-            overlay.resizeSelected(-10);
-            updateEditBar();
-        }));
-        row2.addView(editButton("Ukuran +", v -> {
-            overlay.resizeSelected(10);
-            updateEditBar();
-        }));
-        row2.addView(editButton("Global −", v -> resizeTouch(-10)));
-        row2.addView(editButton("Global +", v -> resizeTouch(10)));
-        editBar.addView(row2);
-
+        // Panel editor kecil dua baris di tengah atas (mockup final),
+        // bukan bar raksasa atas-bawah.  Lebar ~72% layar, maks 560dp,
+        // di bawah hint MODE EDIT yang digambar overlay.
+        editBar = Ui.editorPanel(this, settings, overlay,
+                () -> setEditMode(false));
+        int screenPx = getResources().getDisplayMetrics().widthPixels;
+        int width = Math.min(dp(560), (int) (screenPx * 0.72f));
         RelativeLayout.LayoutParams editLp = new RelativeLayout.LayoutParams(
-                RelativeLayout.LayoutParams.WRAP_CONTENT,
-                RelativeLayout.LayoutParams.WRAP_CONTENT);
+                width, RelativeLayout.LayoutParams.WRAP_CONTENT);
         editLp.addRule(RelativeLayout.ALIGN_PARENT_TOP);
         editLp.addRule(RelativeLayout.CENTER_HORIZONTAL);
-        editLp.topMargin = dp(44);
+        editLp.topMargin = dp(38);
         editBar.setLayoutParams(editLp);
         editBar.setVisibility(View.GONE);
         mLayout.addView(editBar);
-        overlay.setOnSelectionChanged(this::updateEditBar);
-        updateEditBar();
-    }
-
-    private void updateEditBar() {
-        if (selectedText == null) return;
-        selectedText.setText(overlay.selectedLabel());
-        toggleVisButton.setText(overlay.selectedShown() ? "Sembunyikan" : "Tampilkan");
-        toggleVisButton.setEnabled(overlay.hasSelection());
-        undoButton.setEnabled(overlay.canUndo());
-    }
-
-    private Button editButton(String label, View.OnClickListener onClick) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setAllCaps(false);
-        b.setTextSize(13);
-        b.setOnClickListener(onClick);
-        return b;
-    }
-
-    private void resizeTouch(int delta) {
-        settings.touchScale = Math.max(70, Math.min(160, settings.touchScale + delta));
-        settings.save();
-        overlay.refreshFromSettings();
-        updateEditBar();
     }
 
     private void setEditMode(boolean edit) {
         overlay.setEditMode(edit);
         editBar.setVisibility(edit ? View.VISIBLE : View.GONE);
-        if (edit) updateEditBar();
         applyPadVisibility();
+        updatePause();
+    }
+
+    /**
+     * 1.0: "Saat pengaturan dibuka" — Jeda game (default) menghentikan
+     * game di batas frame native (audio ikut jeda) selama panel
+     * pengaturan (gear/swipe Back, termasuk submenu) atau editor tata
+     * letak terbuka; Tetap jalan = perilaku lama. Dipanggil di setiap
+     * transisi buka/tutup supaya tidak ada jalur yang lupa resume.
+     */
+    private void updatePause() {
+        boolean want = settings != null && settings.pauseOnSettings
+                && ((settingsDialog != null && settingsDialog.isShowing())
+                    || (overlay != null && overlay.isEditMode()));
+        if (want == pauseHeld) return;
+        pauseHeld = want;
+        if (overlay != null) overlay.resetState();
+        try {
+            NativeBridge.nativeSetPaused(want);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+        logBack(want ? "jeda game (pengaturan/editor terbuka)"
+                     : "game lanjut", null);
     }
 
     // ---- Gamepad connect/disconnect + auto-hide overlay ----
@@ -296,8 +323,8 @@ public final class GameActivity extends SDLActivity {
         padStateKnown = true;
         if (changed && toastOnChange) {
             Toast.makeText(this, connected
-                    ? "Gamepad terhubung: " + padName
-                    : "Gamepad terputus", Toast.LENGTH_SHORT).show();
+                    ? Lang.t(settings, "Gamepad terhubung: ", "Gamepad connected: ") + padName
+                    : Lang.t(settings, "Gamepad terputus", "Gamepad disconnected"), Toast.LENGTH_SHORT).show();
             if (!connected) manualShowOverride = false;
         }
         applyPadVisibility();
@@ -312,16 +339,25 @@ public final class GameActivity extends SDLActivity {
 
     private void showSettings() {
         if (overlay != null) overlay.resetState();
-        SettingsDialog.show(this, settings, new SettingsDialog.Listener() {
+        settingsDialog = SettingsDialog.show(this, settings, new SettingsDialog.Listener() {
             @Override public void onSettingsChanged() {
                 manualShowOverride = false;
+                overlay.setOpacityPreview(-1);
                 overlay.refreshFromSettings();
                 fpsText.setVisibility(settings.fpsOverlay ? View.VISIBLE : View.GONE);
                 refreshPadState(false, false);
             }
+            @Override public void onOpacityPreview(int opacity) {
+                overlay.setOpacityPreview(opacity);
+            }
             @Override public void onEditLayout() { setEditMode(true); }
             @Override public boolean onEditLayoutSupported() { return true; }
             @Override public void onExitGame() {
+                if (pauseHeld) {
+                    pauseHeld = false;
+                    try { NativeBridge.nativeSetPaused(false); }
+                    catch (UnsatisfiedLinkError ignored) {}
+                }
                 // Back to the launcher.  onDestroy() then exits this
                 // ":game" process, so the next Play gets a fresh address
                 // space; the launcher process is untouched.
@@ -329,19 +365,27 @@ public final class GameActivity extends SDLActivity {
             }
             @Override public boolean onExitSupported() { return true; }
         });
+        // Tutup panel (Simpan/Batal/swipe Back/keluar editor) -> cek ulang
+        // jeda setelah transisi selesai: masuk editor dari submenu
+        // men-dismiss panel dulu baru setEditMode(true), jadi ceknya
+        // di-post agar editor yang baru terbuka tetap menjeda.
+        settingsDialog.setOnDismissListener(d -> handler.post(this::updatePause));
+        updatePause();
     }
 
     @Override
     public void onBackPressed() {
-        if (overlay != null && overlay.isEditMode()) {
-            setEditMode(false);
-        } else {
-            showSettings();
-        }
+        handleBack();
     }
 
     @Override
     protected void onDestroy() {
+        if (pauseHeld) {
+            pauseHeld = false;
+            try { NativeBridge.nativeSetPaused(false); }
+            catch (UnsatisfiedLinkError ignored) {}
+        }
+        unregisterBackGesture();
         handler.removeCallbacks(fpsRunnable);
         if (inputManager != null)
             inputManager.unregisterInputDeviceListener(padListener);
@@ -396,11 +440,9 @@ public final class GameActivity extends SDLActivity {
                 double dt = (now - lastFpsTime) / 1000.0;
                 if (dt > 0) {
                     double fps = (frames - lastFrameCount) / dt;
-                    // Setara "%.0f fps  frame %d" tanpa String.format;
-                    // setText hanya bila teksnya benar-benar berubah.
+                    // Beta 8: FPS watch simpel, cuma angka FPS.
                     fpsBuilder.setLength(0);
-                    fpsBuilder.append(Math.round(fps))
-                            .append(" fps  frame ").append(frames);
+                    fpsBuilder.append(Math.round(fps)).append(" FPS");
                     if (!builderEquals(fpsBuilder, lastFpsText)) {
                         lastFpsText = fpsBuilder.toString();
                         fpsText.setText(lastFpsText);

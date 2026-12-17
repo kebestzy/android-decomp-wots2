@@ -9,10 +9,9 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 message(STATUS "WOTS2 Android build type: ${CMAKE_BUILD_TYPE} ABI: ${ANDROID_ABI}")
 
-# Project root: android/app/src/main/cpp -> ../../../../.. = repo root
-# (this fork keeps the decompiled sources at the root, Android app in android/)
+# Project root: android/app/src/main/cpp -> ../../../../.. = wots2-android-v2/
 get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
-set(WOTS2 ${ROOT})
+set(WOTS2 ${ROOT}/decomp_wots2)
 set(THIRD ${ROOT}/third_party)
 
 # SDL2 (official source, android-project structure): SDLActivity + EGL +

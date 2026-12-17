@@ -207,6 +207,7 @@ struct Settings {
 };
 
 std::atomic<bool> g_settingsPending{false};
+std::atomic<bool> g_pauseRequested{false};  // 1.0: jeda saat pengaturan/editor
 Settings g_settings;
 std::atomic<bool> g_vibration{true};
 std::string g_filesDir;
@@ -605,6 +606,37 @@ void frame_hook() {
 // Awal end_frame(), sebelum size_frame(): terapkan settings pending,
 // lalu satu tick DRS dari angka frame terakhir yang selesai.
 void frame_begin_hook() {
+    // 1.0 jeda pengaturan: berhenti di batas frame ini (logic frame ini
+    // sudah selesai, gambarnya belum dipresent) sampai panel/editor
+    // ditutup. Audio device ikut jeda jadi BGM/SE tidak jalan sendiri;
+    // input dibaca state-based oleh pad poll, dan antrean event tombol
+    // dibuang saat lanjut supaya tekanan selama jeda tidak meledak.
+    // end_frame sendiri mengoreksi t0 setelah jeda panjang (tidak ada
+    // catch-up burst), dan DRS diberi grace 1 dtk supaya interval jeda
+    // tidak terbaca frame drop.
+    if (g_pauseRequested.load()) {
+        const double pauseStart = now_ms();
+        hal::spu2::set_paused(true);
+        printf("[pause] game jeda (pengaturan/editor terbuka)\n");
+        fflush(stdout);
+        while (g_pauseRequested.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        hal::spu2::set_paused(false);
+        SDL_FlushEvent(SDL_KEYDOWN);
+        SDL_FlushEvent(SDL_KEYUP);
+        SDL_FlushEvent(SDL_CONTROLLERBUTTONDOWN);
+        SDL_FlushEvent(SDL_CONTROLLERBUTTONUP);
+        SDL_FlushEvent(SDL_JOYBUTTONDOWN);
+        SDL_FlushEvent(SDL_JOYBUTTONUP);
+        if (g_drsInit) {
+            g_drs.graceUntilMs = now_ms() + 1000.0;
+            g_drs.highSinceMs = 0;
+            g_drs.lowSinceMs = 0;
+        }
+        printf("[pause] game lanjut setelah %.1f dtk\n",
+               (now_ms() - pauseStart) / 1000.0);
+        fflush(stdout);
+    }
     const double now = now_ms();
     if (g_settingsPending.exchange(false)) {
         g_drs.reset(g_settings.resMult, now);
@@ -744,6 +776,11 @@ Java_com_zuher_wots2_NativeBridge_nativeApplySettings(JNIEnv*, jclass, jfloat re
 JNIEXPORT jint JNICALL
 Java_com_zuher_wots2_NativeBridge_nativeFrameCount(JNIEnv*, jclass) {
     return (jint)hal::gs::frame_count();
+}
+
+JNIEXPORT void JNICALL
+Java_com_zuher_wots2_NativeBridge_nativeSetPaused(JNIEnv*, jclass, jboolean paused) {
+    g_pauseRequested.store(paused == JNI_TRUE);
 }
 
 }  // extern "C"
