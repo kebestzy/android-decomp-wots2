@@ -60,26 +60,26 @@ public final class GamepadUi {
 
     /** Target DualShock: {kunci SDL, label, binding default}. */
     private static final String[][] TARGETS = {
-            {"a", "✕  Cross", "b0"},
-            {"b", "○  Circle", "b1"},
-            {"x", "□  Square", "b2"},
-            {"y", "△  Triangle", "b3"},
-            {"leftshoulder", "L1", "b9"},
-            {"rightshoulder", "R1", "b10"},
-            {"lefttrigger", "L2", "b15"},
-            {"righttrigger", "R2", "b16"},
-            {"back", "Select", "b4"},
-            {"start", "Start", "b6"},
-            {"leftstick", "L3 (tekan stick kiri)", "b7"},
-            {"rightstick", "R3 (tekan stick kanan)", "b8"},
-            {"dpup", "D-Pad Atas", "b11"},
-            {"dpdown", "D-Pad Bawah", "b12"},
-            {"dpleft", "D-Pad Kiri", "b13"},
-            {"dpright", "D-Pad Kanan", "b14"},
-            {"leftx", "Stick kiri — horizontal", "a0"},
-            {"lefty", "Stick kiri — vertikal", "a1"},
-            {"rightx", "Stick kanan — horizontal", "a2"},
-            {"righty", "Stick kanan — vertikal", "a3"},
+            {"a", "✕  Silang", "b0", "✕  Cross"},
+            {"b", "○  Lingkaran", "b1", "○  Circle"},
+            {"x", "□  Kotak", "b2", "□  Square"},
+            {"y", "△  Segitiga", "b3", "△  Triangle"},
+            {"leftshoulder", "L1", "b9", "L1"},
+            {"rightshoulder", "R1", "b10", "R1"},
+            {"lefttrigger", "L2", "b15", "L2"},
+            {"righttrigger", "R2", "b16", "R2"},
+            {"back", "Select", "b4", "Select"},
+            {"start", "Start", "b6", "Start"},
+            {"leftstick", "L3 (tekan stick kiri)", "b7", "L3 (press left stick)"},
+            {"rightstick", "R3 (tekan stick kanan)", "b8", "R3 (press right stick)"},
+            {"dpup", "D-Pad Atas", "b11", "D-Pad Up"},
+            {"dpdown", "D-Pad Bawah", "b12", "D-Pad Down"},
+            {"dpleft", "D-Pad Kiri", "b13", "D-Pad Left"},
+            {"dpright", "D-Pad Kanan", "b14", "D-Pad Right"},
+            {"leftx", "Stick kiri — horizontal", "a0", "Left stick — horizontal"},
+            {"lefty", "Stick kiri — vertikal", "a1", "Left stick — vertical"},
+            {"rightx", "Stick kanan — horizontal", "a2", "Right stick — horizontal"},
+            {"righty", "Stick kanan — vertikal", "a3", "Right stick — vertical"},
     };
 
     public static void show(Activity activity, SettingsStore settings) {
@@ -303,7 +303,7 @@ public final class GamepadUi {
         try (FileWriter w = new FileWriter(f)) {
             w.write(sb.toString());
         } catch (IOException e) {
-            Toast.makeText(ctx, "Gagal menulis " + MAPPING_FILE + ": " + e.getMessage(),
+            Toast.makeText(ctx, Lang.t(new SettingsStore(ctx), "Gagal menulis ", "Failed to write ") + MAPPING_FILE + ": " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -373,29 +373,23 @@ public final class GamepadUi {
             statusView = Ui.body(activity, "");
             status.addView(statusView);
             status.addView(Ui.caption(activity,
-                    "Cara menyambungkan: Bluetooth (pairing dulu di Pengaturan Android) "
-                            + "atau kabel/dongle 2,4 GHz lewat USB-OTG — dongle wireless "
-                            + "terbaca sebagai gamepad USB. Gamepad \"WiFi\" tidak punya "
-                            + "protokol standar yang dikenali Android sebagai perangkat "
-                            + "input, jadi tidak didukung; yang dijual sebagai wireless "
-                            + "hampir selalu Bluetooth atau dongle USB di atas."));
-            status.addView(Ui.secondaryButton(activity, "Perbarui status", v -> refresh()));
+                    Lang.t(settings, "Cara menyambungkan: Bluetooth (pairing dulu di Pengaturan Android) atau kabel/dongle 2,4 GHz lewat USB-OTG — dongle wireless terbaca sebagai gamepad USB. Gamepad \"WiFi\" tidak punya protokol standar yang dikenali Android sebagai perangkat input, jadi tidak didukung; yang dijual sebagai wireless hampir selalu Bluetooth atau dongle USB di atas.", "How to connect: Bluetooth (pair first in Android Settings) or a cable/2.4 GHz dongle via USB-OTG — a wireless dongle shows up as a USB gamepad. \"WiFi\" gamepads have no standard protocol Android recognizes as an input device, so they are not supported; ones sold as wireless are almost always Bluetooth or a USB dongle as above.")));
+            status.addView(Ui.secondaryButton(activity, Lang.t(settings, "Perbarui status", "Refresh status"), v -> refresh()));
             root.addView(status);
 
-            root.addView(Ui.header(activity, "GETARAN (RUMBLE)"));
+            root.addView(Ui.header(activity, Lang.t(settings, "GETARAN", "RUMBLE")));
             LinearLayout rumbleCard = Ui.card(activity);
-            rumbleCard.addView(Ui.label(activity, "Rumble diarahkan ke"));
+            rumbleCard.addView(Ui.label(activity, Lang.t(settings, "Getaran diarahkan ke", "Rumble goes to")));
             final Spinner rumble = Ui.spinner(activity,
-                    new String[]{"Mati", "Gamepad saja", "HP saja"},
+                    new String[]{Lang.t(settings, "Mati", "Off"), Lang.t(settings, "Gamepad saja", "Gamepad only"), Lang.t(settings, "HP saja", "Phone only")},
                     Math.max(0, Math.min(2, settings.rumblePad)));
             rumbleSpinner = rumble;
             rumbleCard.addView(rumble);
             rumbleCard.addView(Ui.caption(activity,
-                    "Berlaku untuk getaran dari game. Getaran HP juga mengikuti "
-                            + "saklar getaran utama di Pengaturan."));
+                    Lang.t(settings, "Berlaku untuk getaran dari game. Getaran HP juga mengikuti saklar getaran utama di Pengaturan.", "Applies to rumble from the game. Phone vibration also follows the main vibration switch in Settings.")));
             root.addView(rumbleCard);
 
-            root.addView(Ui.header(activity, "REMAP TOMBOL (DUALSHOCK)"));
+            root.addView(Ui.header(activity, Lang.t(settings, "PETAKAN ULANG TOMBOL (DUALSHOCK)", "REMAP BUTTONS (DUALSHOCK)")));
             remapCard = Ui.card(activity);
             root.addView(remapCard);
 
@@ -406,15 +400,15 @@ public final class GamepadUi {
             AlertDialog dialog = new AlertDialog.Builder(activity)
                     .setTitle("Gamepad")
                     .setView(scroll)
-                    .setPositiveButton("Simpan & terapkan", (d, w) -> {
+                    .setPositiveButton(Lang.t(settings, "Simpan & terapkan", "Save & apply"), (d, w) -> {
                         settings.rumblePad = rumble.getSelectedItemPosition();
                         settings.save();
                         writeMappingFile(activity, settings.rumblePad);
                         Toast.makeText(activity,
-                                "Mapping gamepad disimpan — berlaku tanpa restart.",
+                                Lang.t(settings, "Pemetaan gamepad disimpan — berlaku tanpa restart.", "Gamepad mapping saved — applies without a restart."),
                                 Toast.LENGTH_SHORT).show();
                     })
-                    .setNegativeButton("Tutup", null)
+                    .setNegativeButton(Lang.t(settings, "Tutup", "Close"), null)
                     .create();
             dialog.setOnDismissListener(d -> unregisterListener());
             // Capture di level dialog: tombol fisik tidak boleh tertelan
@@ -512,21 +506,16 @@ public final class GamepadUi {
             List<InputDevice> pads = gamepads();
             if (pads.isEmpty()) {
                 selected = null;
-                statusView.setText("Tidak ada gamepad terhubung.\n"
-                        + "Sambungkan lewat Bluetooth atau USB-OTG, lalu tekan "
-                        + "\"Perbarui status\". Di dalam game, koneksi juga tercatat "
-                        + "di log sebagai baris [PAD].");
+                statusView.setText(Lang.t(settings, "Tidak ada gamepad terhubung.\nSambungkan lewat Bluetooth atau USB-OTG, lalu tekan \"Perbarui status\". Di dalam game, koneksi juga tercatat di log sebagai baris [PAD].", "No gamepad connected.\nConnect via Bluetooth or USB-OTG, then tap \"Refresh status\". In game, connections are also recorded in the log as [PAD] lines."));
             } else {
                 StringBuilder sb = new StringBuilder();
                 for (InputDevice d : pads) {
                     sb.append("● ").append(d.getName())
-                            .append(String.format(Locale.US, "  (vendor %04x, produk %04x, %d axis)",
+                            .append(String.format(Locale.US, (Lang.en(settings) ? "  (vendor %04x, product %04x, %d axes)" : "  (vendor %04x, produk %04x, %d axis)"),
                                     d.getVendorId(), d.getProductId(), sortedAxes(d).size()))
                             .append('\n');
                 }
-                sb.append("Remap di bawah berlaku untuk perangkat pertama. "
-                        + "Pad tanpa mapping bawaan SDL tetap dipakai dengan "
-                        + "mapping posisional; remap di sini menimpanya.");
+                sb.append(Lang.t(settings, "Pemetaan ulang di bawah berlaku untuk perangkat pertama. Pad tanpa pemetaan bawaan SDL tetap dipakai dengan pemetaan posisional; pemetaan ulang di sini menimpanya.", "The remap below applies to the first device. A pad without a built-in SDL mapping still works with positional mapping; remapping here overrides it."));
                 statusView.setText(sb.toString());
                 selected = pads.get(0);
             }
@@ -551,23 +540,21 @@ public final class GamepadUi {
             rowButtons.clear();
             if (selected == null) {
                 remapCard.addView(Ui.caption(activity,
-                        "Sambungkan gamepad dulu untuk remap. Mapping yang sudah "
-                                + "tersimpan tetap berlaku saat perangkat itu tersambung lagi."));
+                        Lang.t(settings, "Sambungkan gamepad dulu untuk memetakan ulang. Pemetaan yang sudah tersimpan tetap berlaku saat perangkat itu tersambung lagi.", "Connect a gamepad first to remap. Saved mappings still apply when that device reconnects.")));
                 return;
             }
             remapCard.addView(Ui.caption(activity,
-                    "Ketuk baris, lalu tekan tombol fisik / gerakkan stick atau "
-                            + "trigger yang diinginkan. Tersimpan per perangkat ("
+                    Lang.t(settings, "Ketuk baris, lalu tekan tombol fisik / gerakkan stick atau trigger yang diinginkan. Tersimpan per perangkat (", "Tap a row, then press the physical button / move the stick or trigger you want. Saved per device (")
                             + selected.getName() + ")."));
             for (String[] t : TARGETS) {
                 final String target = t[0];
                 Button b = Ui.secondaryButton(activity,
-                        t[1] + "   →   " + bindingFor(target, t[2]),
-                        v -> startCapture(target, t[1]));
+                        (Lang.en(settings) ? t[3] : t[1]) + "   →   " + bindingFor(target, t[2]),
+                        v -> startCapture(target, Lang.en(settings) ? t[3] : t[1]));
                 rowButtons.put(target, b);
                 remapCard.addView(b);
             }
-            remapCard.addView(Ui.smallButton(activity, "Reset remap perangkat ini", true, v -> {
+            remapCard.addView(Ui.smallButton(activity, Lang.t(settings, "Atur ulang pemetaan perangkat ini", "Reset this device\u2019s remap"), true, v -> {
                 String desc = descriptor();
                 if (desc == null) return;
                 SharedPreferences.Editor e = prefs.edit();
@@ -575,7 +562,7 @@ public final class GamepadUi {
                 e.apply();
                 writeMappingFile(activity, currentRumble());
                 rebuildRemapRows();
-                Toast.makeText(activity, "Remap direset ke default posisional.",
+                Toast.makeText(activity, Lang.t(settings, "Pemetaan diatur ulang ke bawaan posisional.", "Remap reset to positional default."),
                         Toast.LENGTH_SHORT).show();
             }));
         }
@@ -583,9 +570,9 @@ public final class GamepadUi {
         private void startCapture(String target, String label) {
             awaitingTarget = target;
             Button b = rowButtons.get(target);
-            if (b != null) b.setText(label + "   →   tekan tombol fisik…");
+            if (b != null) b.setText(label + Lang.t(settings, "   →   tekan tombol fisik…", "   →   press a physical button…"));
             root.requestFocus();
-            Toast.makeText(activity, "Tekan tombol untuk " + label,
+            Toast.makeText(activity, Lang.t(settings, "Tekan tombol untuk ", "Press a button for ") + label,
                     Toast.LENGTH_SHORT).show();
         }
 

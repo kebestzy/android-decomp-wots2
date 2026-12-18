@@ -129,7 +129,7 @@ public final class SettingsDialog {
         grafis.addView(Ui.label(activity, t(s, "Target FPS", "Frame rate")));
         Chips fps = new Chips(activity, new String[]{"30", "60"}, s.fps >= 60 ? 1 : 0);
         grafis.addView(fps.view);
-        Ui.SwitchRow wide = Ui.switchRow(activity, "Widescreen", null, s.widescreen);
+        Ui.SwitchRow wide = Ui.switchRow(activity, t(s, "Layar lebar", "Widescreen"), null, s.widescreen);
         grafis.addView(wide.view);
         root.addView(grafis);
 

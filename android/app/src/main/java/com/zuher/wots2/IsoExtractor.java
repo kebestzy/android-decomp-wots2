@@ -38,6 +38,8 @@ public final class IsoExtractor {
     }
 
     private final FileChannel channel;
+    static boolean english;
+    private static String m(String id, String en) { return english ? en : id; }
     private int blockSize = 2048;
 
     public IsoExtractor(FileChannel channel) {
@@ -64,24 +66,25 @@ public final class IsoExtractor {
         }
         if (!hasSlus || !hasVolume) {
             throw new IsoException(
-                    "Ini bukan disc Way of the Samurai 2 NTSC-U (SLUS-208.93).\n"
-                            + "SLUS_208.93: " + (hasSlus ? "ada" : "TIDAK ADA")
-                            + ", VOLUME.DAT: " + (hasVolume ? "ada" : "TIDAK ADA") + ".\n"
-                            + "Isi ISO di level atas: " + String.join(", ", topLevel));
+                    m("Ini bukan disc Way of the Samurai 2 NTSC-U (SLUS-208.93).\n",
+                              "This is not a Way of the Samurai 2 NTSC-U disc (SLUS-208.93).\n")
+                            + "SLUS_208.93: " + (hasSlus ? m("ada", "present") : m("TIDAK ADA", "MISSING"))
+                            + ", VOLUME.DAT: " + (hasVolume ? m("ada", "present") : m("TIDAK ADA", "MISSING")) + ".\n"
+                            + m("Isi ISO di level atas: ", "Top-level ISO contents: ") + String.join(", ", topLevel));
         }
         // SYSTEM.CNF should name the boot executable.
         for (Entry e : all) {
             if (e.path.equals("SYSTEM.CNF") && e.size < 65536) {
                 String cnf = new String(readBytes(e.extent, (int) e.size), StandardCharsets.US_ASCII);
                 if (!cnf.toUpperCase(Locale.US).contains("SLUS_208.93")) {
-                    throw new IsoException("SYSTEM.CNF tidak menunjuk SLUS_208.93:\n" + cnf.trim());
+                    throw new IsoException(m("SYSTEM.CNF tidak menunjuk SLUS_208.93:\n", "SYSTEM.CNF does not point to SLUS_208.93:\n") + cnf.trim());
                 }
             }
             if (e.path.equals("SLUS_208.93")) {
                 byte[] magic = readBytes(e.extent, 4);
                 if (magic.length < 4 || magic[0] != 0x7f || magic[1] != 'E'
                         || magic[2] != 'L' || magic[3] != 'F') {
-                    throw new IsoException("SLUS_208.93 di ISO ini bukan file ELF yang valid.");
+                    throw new IsoException(m("SLUS_208.93 di ISO ini bukan file ELF yang valid.", "SLUS_208.93 in this ISO is not a valid ELF file."));
                 }
             }
         }
@@ -94,7 +97,7 @@ public final class IsoExtractor {
             File out = new File(destDir, e.path);
             File parent = out.getParentFile();
             if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                throw new IOException("Tidak bisa membuat folder " + parent);
+                throw new IOException(m("Tidak bisa membuat folder ", "Cannot create folder ") + parent);
             }
             if (progress != null) progress.onProgress(e.path, done, total);
             try (FileOutputStream fos = new FileOutputStream(out)) {
@@ -105,7 +108,7 @@ public final class IsoExtractor {
                     bb.clear();
                     bb.limit((int) Math.min(buf.length, remaining));
                     int n = channel.read(bb, pos);
-                    if (n < 0) throw new IOException("ISO terpotong saat membaca " + e.path);
+                    if (n < 0) throw new IOException(m("ISO terpotong saat membaca ", "ISO truncated while reading ") + e.path);
                     fos.write(buf, 0, n);
                     pos += n;
                     remaining -= n;
@@ -123,14 +126,14 @@ public final class IsoExtractor {
         byte[] pvd = readBytes(16, 2048);
         if (pvd.length < 2048 || pvd[0] != 1
                 || pvd[1] != 'C' || pvd[2] != 'D' || pvd[3] != '0' || pvd[4] != '0' || pvd[5] != '1') {
-            throw new IsoException("File ini bukan image ISO9660 (tidak ada CD001 di sektor 16). "
-                    + "Pilih file .iso hasil dump disc PS2 kamu, bukan .zip/.7z/.bin.");
+            throw new IsoException(m("File ini bukan image ISO9660 (tidak ada CD001 di sektor 16). Pilih file .iso hasil dump disc PS2 kamu, bukan .zip/.7z/.bin.",
+                    "This file is not an ISO9660 image (no CD001 at sector 16). Choose the .iso dump of your PS2 disc, not a .zip/.7z/.bin."));
         }
         blockSize = u16le(pvd, 128);
         if (blockSize != 2048 && blockSize != 1024 && blockSize != 512) blockSize = 2048;
         // Root directory record at offset 156.
         Entry root = parseRecord(pvd, 156, "");
-        if (root == null) throw new IsoException("Root directory ISO tidak terbaca.");
+        if (root == null) throw new IsoException(m("Root directory ISO tidak terbaca.", "ISO root directory is unreadable."));
         List<Entry> out = new ArrayList<>();
         walk(root, "", out, 0);
         return out;

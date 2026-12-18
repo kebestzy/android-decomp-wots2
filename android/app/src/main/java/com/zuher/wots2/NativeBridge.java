@@ -69,7 +69,7 @@ public final class NativeBridge {
             // perubahan DRS beruntun memperbarui teks, bukan menumpuk toast.
             int hundredths = Math.round(mult * 100f);
             drsBuilder.setLength(0);
-            drsBuilder.append("Resolusi ").append(hundredths / 100).append('.');
+            drsBuilder.append(Lang.t(new SettingsStore(ctx), "Resolusi ", "Resolution ")).append(hundredths / 100).append('.');
             int frac = hundredths % 100;
             if (frac < 10) drsBuilder.append('0');
             drsBuilder.append(frac).append("x (DRS)");

@@ -114,7 +114,7 @@ public final class MainActivity extends Activity {
         column.addView(Ui.buttonRow(this,
                 Ui.secondaryButton(this, Lang.t(settings, "Pengaturan", "Settings"), v ->
                         SettingsDialog.show(this, settings, () -> refreshStatus())),
-                Ui.secondaryButton(this, "Save & Backup", v -> showSaveBackups())));
+                Ui.secondaryButton(this, Lang.t(settings, "Save & Cadangan", "Save & Backup"), v -> showSaveBackups())));
 
         // Bahasa / Language (Beta 7)
         column.addView(Ui.buttonRow(this,
@@ -225,7 +225,7 @@ Lang.t(settings,
 
     private void play() {
         if (!gameReady(this)) {
-            toast("Data game belum ada. Pilih ISO dulu.");
+            toast(Lang.t(settings, "Data game belum ada. Pilih ISO dulu.", "No game data yet. Choose an ISO first."));
             return;
         }
         // GameActivity lives in its own ":game" process (manifest), which
@@ -249,7 +249,7 @@ Lang.t(settings,
     private void exportSave() {
         File card = new File(getFilesDir(), "wots2_card");
         if (!card.isDirectory() || dirSize(card) == 0) {
-            toast("Belum ada save untuk diekspor.");
+            toast(Lang.t(settings, "Belum ada save untuk diekspor.", "No save to export yet."));
             return;
         }
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
@@ -288,7 +288,7 @@ Lang.t(settings,
         for (int i = 1; i <= SaveBackup.SLOT_COUNT; i++) {
             addSlotRow(root, "slot" + i, "Slot " + i);
         }
-        addSlotRow(root, SaveBackup.AUTO, "Auto (sebelum restore terakhir)");
+        addSlotRow(root, SaveBackup.AUTO, Lang.t(settings, "Otomatis (sebelum pemulihan terakhir)", "Auto (before last restore)"));
         root.addView(Ui.buttonRow(this,
                 Ui.secondaryButton(this, Lang.t(settings, "Ekspor save (zip)…", "Export save (zip)…"),
                         v -> { if (backupDialog != null) backupDialog.dismiss(); exportSave(); }),
@@ -308,7 +308,7 @@ Lang.t(settings,
         scroll.setBackgroundColor(Ui.BG);
         scroll.addView(root);
         backupDialog = new AlertDialog.Builder(this)
-                .setTitle("Save & Backup")
+                .setTitle(Lang.t(settings, "Save & Cadangan", "Save & Backup"))
                 .setView(scroll)
                 .setNegativeButton(Lang.t(settings, "Tutup", "Close"), null)
                 .create();
@@ -323,21 +323,21 @@ Lang.t(settings,
         label.setTypeface(Typeface.DEFAULT_BOLD);
         label.setLayoutParams(Ui.matchWidth(this, 2));
         card.addView(label);
-        TextView detail = Ui.caption(this, info == null ? "(kosong)" : info);
+        TextView detail = Ui.caption(this, info == null ? Lang.t(settings, "(kosong)", "(empty)") : info);
         detail.setLayoutParams(Ui.matchWidth(this, 8));
         card.addView(detail);
 
         java.util.List<Button> buttons = new java.util.ArrayList<>();
         if (!SaveBackup.AUTO.equals(slot)) {
-            buttons.add(Ui.smallButton(this, "Backup ke sini", false,
+            buttons.add(Ui.smallButton(this, Lang.t(settings, "Cadangkan ke sini", "Back up here"), false,
                     v -> confirmBackup(slot, title)));
         }
         if (info != null) {
-            buttons.add(Ui.smallButton(this, "Restore", false,
+            buttons.add(Ui.smallButton(this, Lang.t(settings, "Pulihkan", "Restore"), false,
                     v -> confirmRestore(slot, title, info)));
-            buttons.add(Ui.smallButton(this, "Hapus", true, v -> {
+            buttons.add(Ui.smallButton(this, Lang.t(settings, "Hapus", "Delete"), true, v -> {
                 SaveBackup.delete(backupsRoot(), slot);
-                toast("Slot " + title + " dihapus.");
+                toast(Lang.t(settings, "Slot ", "Slot ") + title + Lang.t(settings, " dihapus.", " deleted."));
                 showSaveBackups();
             }));
         }
@@ -362,75 +362,74 @@ Lang.t(settings,
 
     private void confirmBackup(String slot, String title) {
         if (!activeCard().isDirectory() || dirSize(activeCard()) == 0) {
-            toast("Belum ada save aktif untuk di-backup.");
+            toast(Lang.t(settings, "Belum ada save aktif untuk dicadangkan.", "No active save to back up yet."));
             return;
         }
         EditText name = new EditText(this);
-        name.setHint("Nama backup (mis. sebelum cutscene Genan)");
+        name.setHint(Lang.t(settings, "Nama cadangan (mis. sebelum cutscene Genan)", "Backup name (e.g. before the Genan cutscene)"));
         String existing = SaveBackup.describe(backupsRoot(), slot);
         new AlertDialog.Builder(this)
-                .setTitle("Backup ke " + title + "?")
+                .setTitle(Lang.t(settings, "Cadangkan ke ", "Back up to ") + title + "?")
                 .setMessage(existing == null
-                        ? "Save aktif disalin ke slot ini."
-                        : "Slot ini berisi: " + existing + "\nIsinya ditimpa.")
+                        ? Lang.t(settings, "Save aktif disalin ke slot ini.", "The active save is copied to this slot.")
+                        : Lang.t(settings, "Slot ini berisi: ", "This slot contains: ") + existing + "\n" + Lang.t(settings, "Isinya ditimpa.", "Its contents will be overwritten."))
                 .setView(name)
-                .setPositiveButton("Backup", (d, w) -> runBackup(slot, name.getText().toString()))
-                .setNegativeButton("Batal", null)
+                .setPositiveButton(Lang.t(settings, "Cadangkan", "Back up"), (d, w) -> runBackup(slot, name.getText().toString()))
+                .setNegativeButton(Lang.t(settings, "Batal", "Cancel"), null)
                 .show();
     }
 
     private void runBackup(String slot, String name) {
         new Thread(() -> {
             try {
+                SaveBackup.english = Lang.en(settings);
                 SaveBackup.backup(activeCard(), backupsRoot(), slot, name);
                 handler.post(() -> {
-                    toast("Save di-backup ke " + slot + ".");
+                    toast(Lang.t(settings, "Save dicadangkan ke ", "Save backed up to ") + slot + ".");
                     refreshStatus();
                     showSaveBackups();
                 });
             } catch (Exception e) {
-                handler.post(() -> toast("Backup gagal: " + e.getMessage()));
+                handler.post(() -> toast(Lang.t(settings, "Pencadangan gagal: ", "Backup failed: ") + e.getMessage()));
             }
         }, "save-backup").start();
     }
 
     private void confirmRestore(String slot, String title, String info) {
         new AlertDialog.Builder(this)
-                .setTitle("Restore " + title + "?")
-                .setMessage("Save aktif DITIMPA oleh:\n" + info + "\n\n"
-                        + "Save aktif sekarang otomatis di-backup ke slot auto "
-                        + "dulu, jadi restore ini bisa dibatalkan dari slot auto. "
-                        + "Jangan restore saat game sedang jalan.")
-                .setPositiveButton("Restore", (d, w) -> runRestore(slot))
-                .setNegativeButton("Batal", null)
+                .setTitle(Lang.t(settings, "Pulihkan ", "Restore ") + title + "?")
+                .setMessage(Lang.t(settings, "Save aktif DITIMPA oleh:", "The active save will be OVERWRITTEN by:") + "\n" + info + "\n\n"
+                        + Lang.t(settings, "Save aktif sekarang otomatis dicadangkan ke slot otomatis dulu, jadi pemulihan ini bisa dibatalkan dari slot otomatis. Jangan memulihkan saat game sedang jalan.", "The current active save is first backed up automatically to the auto slot, so this restore can be undone from the auto slot. Do not restore while the game is running."))
+                .setPositiveButton(Lang.t(settings, "Pulihkan", "Restore"), (d, w) -> runRestore(slot))
+                .setNegativeButton(Lang.t(settings, "Batal", "Cancel"), null)
                 .show();
     }
 
     private void runRestore(String slot) {
         new Thread(() -> {
             try {
+                SaveBackup.english = Lang.en(settings);
                 SaveBackup.restore(activeCard(), backupsRoot(), slot);
                 handler.post(() -> {
-                    toast("Save di-restore dari " + slot + ".");
+                    toast(Lang.t(settings, "Save dipulihkan dari ", "Save restored from ") + slot + ".");
                     refreshStatus();
                     showSaveBackups();
                 });
             } catch (Exception e) {
-                handler.post(() -> toast("Restore gagal: " + e.getMessage()));
+                handler.post(() -> toast(Lang.t(settings, "Pemulihan gagal: ", "Restore failed: ") + e.getMessage()));
             }
         }, "save-restore").start();
     }
 
     private void confirmDeleteGame() {
         new AlertDialog.Builder(this)
-                .setTitle("Hapus data game?")
-                .setMessage("Folder hasil ekstrak ISO dihapus (save TIDAK ikut terhapus). "
-                        + "Kamu harus pilih ISO lagi untuk main.")
-                .setPositiveButton("Hapus", (d, w) -> {
+                .setTitle(Lang.t(settings, "Hapus data game?", "Delete game data?"))
+                .setMessage(Lang.t(settings, "Folder hasil ekstrak ISO dihapus (save TIDAK ikut terhapus). Kamu harus pilih ISO lagi untuk main.", "The extracted ISO folder is deleted (your save is NOT deleted). You must choose the ISO again to play."))
+                .setPositiveButton(Lang.t(settings, "Hapus", "Delete"), (d, w) -> {
                     deleteTree(gameDir(this));
                     refreshStatus();
                 })
-                .setNegativeButton("Batal", null)
+                .setNegativeButton(Lang.t(settings, "Batal", "Cancel"), null)
                 .show();
     }
 
@@ -447,7 +446,7 @@ Lang.t(settings,
     private void importIso(Uri uri) {
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(1000);
-        TextView label = Ui.body(this, "Membaca ISO…");
+        TextView label = Ui.body(this, Lang.t(settings, "Membaca ISO…", "Reading ISO…"));
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = Ui.dp(this, 20);
@@ -455,7 +454,7 @@ Lang.t(settings,
         box.addView(label);
         box.addView(bar);
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Ekstrak ISO")
+                .setTitle(Lang.t(settings, "Ekstrak ISO", "Extract ISO"))
                 .setView(box)
                 .setCancelable(false)
                 .create();
@@ -465,7 +464,7 @@ Lang.t(settings,
             File partial = new File(getFilesDir(), "game.partial");
             try {
                 deleteTree(partial);
-                if (!partial.mkdirs()) throw new IOException("Tidak bisa membuat " + partial);
+                if (!partial.mkdirs()) throw new IOException(Lang.t(settings, "Tidak bisa membuat ", "Cannot create ") + partial);
                 IsoExtractor.Progress progress = (file, done, tot) -> {
                     int pct = tot > 0 ? (int) (done * 1000 / tot) : 0;
                     handler.post(() -> {
@@ -481,9 +480,9 @@ Lang.t(settings,
                     // Some SAF providers hand out a non-seekable pipe.  Copy
                     // the ISO to cache once, then extract from the copy.
                     handler.post(() -> label.setText(
-                            "File tidak bisa di-seek, menyalin ISO ke cache dulu…"));
+                            Lang.t(settings, "File tidak bisa di-seek, menyalin ISO ke cache dulu…", "File is not seekable, copying the ISO to cache first…")));
                     deleteTree(partial);
-                    if (!partial.mkdirs()) throw new IOException("Tidak bisa membuat " + partial);
+                    if (!partial.mkdirs()) throw new IOException(Lang.t(settings, "Tidak bisa membuat ", "Cannot create ") + partial);
                     File tmp = new File(getCacheDir(), "import.iso");
                     try (InputStream in = getContentResolver().openInputStream(uri);
                          FileOutputStream out = new FileOutputStream(tmp)) {
@@ -494,6 +493,7 @@ Lang.t(settings,
                     }
                     try (FileInputStream fis = new FileInputStream(tmp);
                          FileChannel channel = fis.getChannel()) {
+                        IsoExtractor.english = Lang.en(settings);
                         total = new IsoExtractor(channel).extract(partial, progress);
                     } finally {
                         //noinspection ResultOfMethodCallIgnored
@@ -503,12 +503,12 @@ Lang.t(settings,
                 File dest = gameDir(this);
                 deleteTree(dest);
                 if (!partial.renameTo(dest)) {
-                    throw new IOException("Ekstrak selesai tapi folder tidak bisa dipindah ke " + dest);
+                    throw new IOException(Lang.t(settings, "Ekstrak selesai tapi folder tidak bisa dipindah ke ", "Extraction finished but the folder cannot be moved to ") + dest);
                 }
                 long extracted = total;
                 handler.post(() -> {
                     dialog.dismiss();
-                    toast("ISO beres diekstrak (" + human(extracted) + "). Tekan MAIN.");
+                    toast(Lang.t(settings, "ISO beres diekstrak (", "ISO extracted (") + human(extracted) + Lang.t(settings, "). Tekan MAIN.", "). Press PLAY."));
                     refreshStatus();
                 });
             } catch (Exception e) {
@@ -516,7 +516,7 @@ Lang.t(settings,
                 handler.post(() -> {
                     dialog.dismiss();
                     new AlertDialog.Builder(this)
-                            .setTitle("ISO gagal diekstrak")
+                            .setTitle(Lang.t(settings, "ISO gagal diekstrak", "ISO extraction failed"))
                             .setMessage(String.valueOf(e.getMessage()))
                             .setPositiveButton("OK", null)
                             .show();
@@ -529,9 +529,10 @@ Lang.t(settings,
     private long extractFromUri(Uri uri, File partial, IsoExtractor.Progress progress)
             throws Exception {
         try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
-            if (pfd == null) throw new IOException("File tidak bisa dibuka.");
+            if (pfd == null) throw new IOException(Lang.t(settings, "File tidak bisa dibuka.", "The file cannot be opened."));
             try (FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
                  FileChannel channel = fis.getChannel()) {
+                IsoExtractor.english = Lang.en(settings);
                 return new IsoExtractor(channel).extract(partial, progress);
             }
         }
@@ -549,7 +550,7 @@ Lang.t(settings,
                 while ((entry = zip.getNextEntry()) != null) {
                     File out = new File(card, entry.getName());
                     if (!out.getCanonicalPath().startsWith(cardPath + File.separator)) {
-                        throw new IOException("Entri zip di luar folder save: " + entry.getName());
+                        throw new IOException(Lang.t(settings, "Entri zip di luar folder save: ", "Zip entry outside the save folder: ") + entry.getName());
                     }
                     if (entry.isDirectory()) {
                         //noinspection ResultOfMethodCallIgnored
@@ -569,11 +570,11 @@ Lang.t(settings,
                 }
                 int done = count;
                 handler.post(() -> {
-                    toast("Save diimpor (" + done + " file).");
+                    toast(Lang.t(settings, "Save diimpor (", "Save imported (") + done + Lang.t(settings, " file).", " files)."));
                     refreshStatus();
                 });
             } catch (Exception e) {
-                handler.post(() -> toast("Impor save gagal: " + e.getMessage()));
+                handler.post(() -> toast(Lang.t(settings, "Impor save gagal: ", "Save import failed: ") + e.getMessage()));
             }
         }, "save-import").start();
     }
@@ -584,9 +585,9 @@ Lang.t(settings,
                  ZipOutputStream zip = new ZipOutputStream(os)) {
                 File card = new File(getFilesDir(), "wots2_card");
                 zipTree(card, card, zip);
-                handler.post(() -> toast("Save diekspor."));
+                handler.post(() -> toast(Lang.t(settings, "Save diekspor.", "Save exported.")));
             } catch (Exception e) {
-                handler.post(() -> toast("Ekspor gagal: " + e.getMessage()));
+                handler.post(() -> toast(Lang.t(settings, "Ekspor gagal: ", "Export failed: ") + e.getMessage()));
             }
         }, "save-export").start();
     }

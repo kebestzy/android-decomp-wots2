@@ -32,12 +32,14 @@ import java.nio.charset.StandardCharsets;
 public final class LogsActivity extends Activity {
     private static final int REQ_EXPORT = 2001;
     private TextView text;
+    private SettingsStore settings;
     private String content = "";
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        settings = new SettingsStore(this);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG);
@@ -53,11 +55,11 @@ public final class LogsActivity extends Activity {
         root.addView(sub);
 
         root.addView(Ui.buttonRow(this,
-                Ui.smallButton(this, "Muat ulang", false, v -> refresh()),
-                Ui.smallButton(this, "Salin", false, v -> copy()),
-                Ui.smallButton(this, "Bagikan", false, v -> share()),
-                Ui.smallButton(this, "Ekspor…", false, v -> exportLog()),
-                Ui.smallButton(this, "Bersihkan", true, v -> clearLog())));
+                Ui.smallButton(this, Lang.t(settings, "Muat ulang", "Reload"), false, v -> refresh()),
+                Ui.smallButton(this, Lang.t(settings, "Salin", "Copy"), false, v -> copy()),
+                Ui.smallButton(this, Lang.t(settings, "Bagikan", "Share"), false, v -> share()),
+                Ui.smallButton(this, Lang.t(settings, "Ekspor…", "Export…"), false, v -> exportLog()),
+                Ui.smallButton(this, Lang.t(settings, "Bersihkan", "Clear"), true, v -> clearLog())));
 
         text = new TextView(this);
         text.setTextSize(11);
@@ -78,7 +80,7 @@ public final class LogsActivity extends Activity {
     }
 
     private void refresh() {
-        text.setText("Memuat log…");
+        text.setText(Lang.t(settings, "Memuat log…", "Loading log…"));
         new Thread(() -> {
             String built = buildContent();
             handler.post(() -> {
@@ -107,7 +109,7 @@ public final class LogsActivity extends Activity {
                 .append(" widescreen=").append(s.widescreen)
                 .append(" lighting=").append(s.lighting)
                 .append(" volume=").append(s.volume).append("\n");
-        sb.append("Data game siap: ").append(MainActivity.gameReady(this)).append("\n\n");
+        sb.append(Lang.t(settings, "Data game siap: ", "Game data ready: ")).append(MainActivity.gameReady(this)).append("\n\n");
 
         sb.append("----- wots2.log -----\n");
         File log = new File(getFilesDir(), "wots2.log");
@@ -118,7 +120,7 @@ public final class LogsActivity extends Activity {
     }
 
     private String readTail(File f, int maxBytes) {
-        if (!f.isFile()) return "(belum ada log — game belum pernah jalan)\n";
+        if (!f.isFile()) return Lang.t(settings, "(belum ada log — game belum pernah jalan)\\n", "(no log yet — the game has never run)\\n");
         try (FileInputStream in = new FileInputStream(f)) {
             long skip = Math.max(0, f.length() - maxBytes);
             long skipped = in.skip(skip);
@@ -131,7 +133,7 @@ public final class LogsActivity extends Activity {
             }
             return new String(data, 0, got, StandardCharsets.UTF_8);
         } catch (Exception e) {
-            return "(gagal baca log: " + e.getMessage() + ")\n";
+            return Lang.t(settings, "(gagal baca log: ", "(failed to read log: ") + e.getMessage() + ")\n";
         }
     }
 
@@ -145,9 +147,9 @@ public final class LogsActivity extends Activity {
                 while ((line = r.readLine()) != null) sb.append(line).append('\n');
             }
             p.waitFor();
-            return sb.length() == 0 ? "(logcat kosong)\n" : sb.toString();
+            return sb.length() == 0 ? Lang.t(settings, "(logcat kosong)\n", "(logcat empty)\n") : sb.toString();
         } catch (Exception e) {
-            return "(logcat tidak bisa dibaca: " + e.getMessage() + ")\n";
+            return Lang.t(settings, "(logcat tidak bisa dibaca: ", "(logcat unreadable: ") + e.getMessage() + ")\n";
         }
     }
 
@@ -155,7 +157,7 @@ public final class LogsActivity extends Activity {
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
             cm.setPrimaryClip(ClipData.newPlainText("WOTS2 log", content));
-            toast("Log disalin (" + content.length() + " karakter).");
+            toast(Lang.t(settings, "Log disalin (", "Log copied (") + content.length() + Lang.t(settings, " karakter).", " characters)."));
         }
     }
 
@@ -167,7 +169,7 @@ public final class LogsActivity extends Activity {
         String tail = content.length() > 60000
                 ? content.substring(content.length() - 60000) : content;
         intent.putExtra(Intent.EXTRA_TEXT, tail);
-        startActivity(Intent.createChooser(intent, "Bagikan log"));
+        startActivity(Intent.createChooser(intent, Lang.t(settings, "Bagikan log", "Share log")));
     }
 
     private void exportLog() {
@@ -197,9 +199,9 @@ public final class LogsActivity extends Activity {
         new Thread(() -> {
             try (OutputStream os = getContentResolver().openOutputStream(uri)) {
                 if (os != null) os.write(snapshot.getBytes(StandardCharsets.UTF_8));
-                handler.post(() -> toast("Log diekspor."));
+                handler.post(() -> toast(Lang.t(settings, "Log diekspor.", "Log exported.")));
             } catch (Exception e) {
-                handler.post(() -> toast("Export gagal: " + e.getMessage()));
+                handler.post(() -> toast(Lang.t(settings, "Ekspor gagal: ", "Export failed: ") + e.getMessage()));
             }
         }, "log-export").start();
     }

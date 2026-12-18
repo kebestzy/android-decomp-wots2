@@ -263,7 +263,7 @@ final class Ui {
         selected.setPadding(dp(ctx, 4), 0, dp(ctx, 4), 0);
         Button toggle = editorButton(ctx, Lang.t(s, "Tampilkan", "Show"), false,
                 v -> overlay.toggleSelectedVisibility());
-        Button undo = editorButton(ctx, "Undo", false, v -> overlay.undoEdit());
+        Button undo = editorButton(ctx, Lang.t(s, "Urungkan", "Undo"), false, v -> overlay.undoEdit());
         Runnable refresh = () -> {
             selected.setText(overlay.selectedLabel());
             toggle.setText(overlay.selectedShown()
@@ -284,7 +284,7 @@ final class Ui {
         Button compact = editorButton(ctx,
                 Lang.t(s, "Preset ringkas", "Compact preset"), false,
                 v -> { overlay.applyPreset(TouchOverlayView.PRESET_RINGKAS); refresh.run(); });
-        Button reset = editorButton(ctx, "Reset", false,
+        Button reset = editorButton(ctx, Lang.t(s, "Atur ulang", "Reset"), false,
                 v -> { overlay.resetLayoutAll(); refresh.run(); });
         undo.setOnClickListener(v -> { overlay.undoEdit(); refresh.run(); });
         for (Button b : new Button[]{done, undo, standard, compact, reset}) {
@@ -316,7 +316,7 @@ final class Ui {
                 v -> { overlay.resizeSelected(-10); refresh.run(); });
         Button bigger = editorButton(ctx, Lang.t(s, "Ukuran +", "Size +"), false,
                 v -> { overlay.resizeSelected(10); refresh.run(); });
-        Button globalDown = editorButton(ctx, "Global −", false,
+        Button globalDown = editorButton(ctx, Lang.t(s, "Global −", "Global −"), false,
                 v -> { overlay.resizeGlobal(-5); refresh.run(); });
         Button globalUp = editorButton(ctx, "Global +", false,
                 v -> { overlay.resizeGlobal(5); refresh.run(); });

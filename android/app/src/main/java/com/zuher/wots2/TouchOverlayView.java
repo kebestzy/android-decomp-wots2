@@ -581,7 +581,7 @@ public final class TouchOverlayView extends View {
             text.setColor(Color.argb(230, 255, 220, 130));
             text.setTextSize(dp(14));
             text.setLetterSpacing(0f);
-            canvas.drawText("MODE EDIT: drag = pindah • cubit = ukuran • merah = sembunyi",
+            canvas.drawText(Lang.t(settings, "MODE EDIT: seret = pindah • cubit = ukuran • merah = sembunyi", "EDIT MODE: drag = move • pinch = size • red = hidden"),
                     getWidth() / 2f, dp(28), text);
         }
     }

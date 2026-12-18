@@ -25,6 +25,8 @@ import java.util.Locale;
 final class SaveBackup {
     static final int SLOT_COUNT = 4;
     static final String AUTO = "auto";
+    static boolean english;
+    private static String m(String id, String en) { return english ? en : id; }
 
     private SaveBackup() {}
 
@@ -61,7 +63,7 @@ final class SaveBackup {
     static void backup(File activeCard, File backupsRoot, String slot, String name)
             throws IOException {
         if (!activeCard.isDirectory() || MainActivity.dirSize(activeCard) == 0) {
-            throw new IOException("Belum ada save aktif untuk di-backup.");
+            throw new IOException(m("Belum ada save aktif untuk dicadangkan.", "No active save to back up yet."));
         }
         File dir = slotDir(backupsRoot, slot);
         File partial = new File(backupsRoot, slot + ".partial");
@@ -74,7 +76,7 @@ final class SaveBackup {
                 meta.getBytes(StandardCharsets.UTF_8));
         MainActivity.deleteTree(dir);
         if (!partial.renameTo(dir)) {
-            throw new IOException("Backup selesai tapi slot tidak bisa dipindah ke " + dir);
+            throw new IOException(m("Pencadangan selesai tapi slot tidak bisa dipindah ke ", "Backup finished but the slot cannot be moved to ") + dir);
         }
     }
 
@@ -87,18 +89,18 @@ final class SaveBackup {
             throws IOException {
         File card = new File(slotDir(backupsRoot, slot), "card");
         if (!card.isDirectory()) {
-            throw new IOException("Slot " + slot + " kosong.");
+            throw new IOException(m("Slot ", "Slot ") + slot + m(" kosong.", " is empty."));
         }
         if (!AUTO.equals(slot) && activeCard.isDirectory()
                 && MainActivity.dirSize(activeCard) > 0) {
-            backup(activeCard, backupsRoot, AUTO, "auto (sebelum restore)");
+            backup(activeCard, backupsRoot, AUTO, m("otomatis (sebelum pemulihan)", "auto (before restore)"));
         }
         File partial = new File(activeCard.getParentFile(), "wots2_card.partial");
         MainActivity.deleteTree(partial);
         copyTree(card, partial);
         MainActivity.deleteTree(activeCard);
         if (!partial.renameTo(activeCard)) {
-            throw new IOException("Restore selesai tapi save tidak bisa dipindah ke "
+            throw new IOException(m("Pemulihan selesai tapi save tidak bisa dipindah ke ", "Restore finished but the save cannot be moved to ")
                     + activeCard);
         }
     }
@@ -110,7 +112,7 @@ final class SaveBackup {
     private static void copyTree(File from, File to) throws IOException {
         if (from.isDirectory()) {
             if (!to.mkdirs() && !to.isDirectory()) {
-                throw new IOException("Tidak bisa membuat " + to);
+                throw new IOException(m("Tidak bisa membuat ", "Cannot create ") + to);
             }
             File[] kids = from.listFiles();
             if (kids != null) {
@@ -120,7 +122,7 @@ final class SaveBackup {
         }
         File parent = to.getParentFile();
         if (parent != null && !parent.mkdirs() && !parent.isDirectory()) {
-            throw new IOException("Tidak bisa membuat " + parent);
+            throw new IOException(m("Tidak bisa membuat ", "Cannot create ") + parent);
         }
         try (FileInputStream in = new FileInputStream(from);
              FileOutputStream out = new FileOutputStream(to)) {
