@@ -33,8 +33,8 @@ You must provide your own legally obtained copy of the game.
 
 1.0 release APK:
 
-- File: `WOTS2-1.0.apk` (5,535,787 bytes, versionName `1.0`,
-  versionCode 26)
+- File: `WOTS2-1.0.apk` (5,539,883 bytes, versionName `1.0`,
+  versionCode 27)
 - SHA256: `72f610bd7df45b1e5ace97023d4249f43f0df4b68fdeaa92ee1e403c217cac70`
 
 ## Features
