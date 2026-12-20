@@ -13,13 +13,13 @@ OpenGL ES 3 renderer was written specifically for Android (with no desktop
 GL shim) and optimized for Snapdragon 680 / Adreno 610-class devices with
 4 GB of RAM.
 
-**Status: 1.0 (stable release).** Tested on the reference device, a Xiaomi
+**Status: 1.1 (stable release).** Tested on the reference device, a Xiaomi
 2201117TY (Snapdragon 680, Android 13). The app name in the launcher is
 **WOTS2**.
 
 ## Download & install
 
-1. Get **WOTS2 1.0** from the
+1. Get **WOTS2 1.1** from the
    [Releases](https://github.com/kebestzy/android-decomp-wots2/releases)
    page.
 2. Install the APK (arm64-v8a, Android 7.0/API 24 or later). Future builds
@@ -31,11 +31,11 @@ GL shim) and optimized for Snapdragon 680 / Adreno 610-class devices with
 **No game data is included** — not in this repository and not in the APK.
 You must provide your own legally obtained copy of the game.
 
-1.0 release APK:
+1.1 release APK:
 
-- File: `WOTS2-1.0.apk` (5,539,883 bytes, versionName `1.0`,
-  versionCode 27)
-- SHA256: `72f610bd7df45b1e5ace97023d4249f43f0df4b68fdeaa92ee1e403c217cac70`
+- File: `WOTS2-1.1.apk` (5,539,883 bytes, versionName `1.1`,
+  versionCode 29)
+- SHA256: `42287ad880a788c59a2ea001bce0f03efd3ba55066b61cf07ccbc9351c90b0a8`
 
 ## Features
 

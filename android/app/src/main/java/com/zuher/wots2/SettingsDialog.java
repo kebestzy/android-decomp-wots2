@@ -129,6 +129,9 @@ public final class SettingsDialog {
         grafis.addView(Ui.label(activity, t(s, "Target FPS", "Frame rate")));
         Chips fps = new Chips(activity, new String[]{"30", "60"}, s.fps >= 60 ? 1 : 0);
         grafis.addView(fps.view);
+        Ui.SwitchRow fpsOverlay = Ui.switchRow(activity,
+                t(s, "Tampilkan FPS", "Show FPS"), null, s.fpsOverlay);
+        grafis.addView(fpsOverlay.view);
         Ui.SwitchRow wide = Ui.switchRow(activity, t(s, "Layar lebar", "Widescreen"), null, s.widescreen);
         grafis.addView(wide.view);
         root.addView(grafis);
@@ -164,6 +167,7 @@ public final class SettingsDialog {
                         s.pauseOnSettings = pauseChips.selected == 0;
                     s.resIndex = res.selected;
                     s.fps = fps.selected == 1 ? 60 : 30;
+                    s.fpsOverlay = fpsOverlay.isChecked();
                     s.drs = drs.isChecked();
                     s.drsIndicator = drsIndicator.isChecked();
                     s.widescreen = wide.isChecked();
@@ -352,7 +356,7 @@ public final class SettingsDialog {
         int pad = Ui.dp(a, 18);
         root.setPadding(pad, Ui.dp(a, 8), pad, Ui.dp(a, 10));
         LinearLayout card = Ui.card(a);
-        String version = "1.0";
+        String version = "1.1";
         try {
             version = a.getPackageManager()
                     .getPackageInfo(a.getPackageName(), 0).versionName;
